@@ -9,7 +9,7 @@ You need a Rhesa product. [Sign in](https://app.rhesa.app/signin), add one, and 
 Your coding agent installs it when it connects to Rhesa (https://rhesa.app/agents.md). By hand, in a terminal:
 
 ```sh
-claude plugin install merle --marketplace hellomerle/merle-plugin
+claude plugin install merle --marketplace rhesa-app/merle-plugin
 ```
 
 It adds the marketplace and installs the plugin in one step. New Claude Code sessions load it.
