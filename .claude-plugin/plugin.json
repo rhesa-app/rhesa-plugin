@@ -1,6 +1,6 @@
 {
   "name": "merle",
-  "version": "0.1.254",
+  "version": "0.1.257",
   "description": "Add Rhesa's feedback button to your app on a branch, and connect your coding agent to what customers report.",
   "author": {
     "name": "Rhesa"

@@ -9,7 +9,7 @@
       "name": "merle",
       "source": "./",
       "description": "Add Rhesa's feedback button to your app on a branch, and connect your coding agent to what customers report.",
-      "version": "0.1.254"
+      "version": "0.1.257"
     }
   ]
 }
