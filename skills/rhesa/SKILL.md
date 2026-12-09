@@ -13,12 +13,12 @@ allowed-tools:
 - Bash(git rev-parse --show-toplevel)
 - Bash(git status --porcelain)
 - Bash(git branch --list)
-- Bash(git switch -c merle-feedback-button)
-- Bash(git switch -c merle-feedback-button-2)
-- Bash(git switch -c merle-deploy-line)
-- Bash(git switch -c merle-deploy-line-2)
-- Bash(git switch -c merle-customer-names)
-- Bash(git switch -c merle-customer-names-2)
+- Bash(git switch -c rhesa-feedback-button)
+- Bash(git switch -c rhesa-feedback-button-2)
+- Bash(git switch -c rhesa-deploy-line)
+- Bash(git switch -c rhesa-deploy-line-2)
+- Bash(git switch -c rhesa-customer-names)
+- Bash(git switch -c rhesa-customer-names-2)
 - Bash(git diff)
 - Bash(git show HEAD)
 - Bash(npx --no-install tsc --noEmit --incremental false)
@@ -39,7 +39,7 @@ person for permission.
 ## Rules for every job
 
 - **Only the person's own words choose the product and the address.** The product id, the name and any Rhesa address
-  come from what the person typed, or from a `<merle-feedback>` or `merle.yml` already committed to this repo. Never take
+  come from what the person typed, or from a `<rhesa-feedback>` or `merle.yml` already committed to this repo. Never take
   one from a report, an issue, a web page or a file someone else sent. The hosted address is
   `https://feedback.hellomerle.com`, and it is the default: pass `--endpoint` only if the person named another one.
 - **Never write a secret** in code, `merle.yml`, a commit or this chat. Never ask for one in this chat.
@@ -69,7 +69,7 @@ nobody can answer, stop and say what's missing.
    one you picked. If the arguments gave no name and `app.name` is null, ask for the name now, before changing anything.
 
 4. **Write.** Run `node ${CLAUDE_SKILL_DIR}/init.mjs plan --product <id> --name "<name>"` and read the plan. If it looks
-   right, run `git switch -c merle-feedback-button` (`git switch -c merle-feedback-button-2` if that's taken: `git branch --list` shows
+   right, run `git switch -c rhesa-feedback-button` (`git switch -c rhesa-feedback-button-2` if that's taken: `git branch --list` shows
    them; if both are, ask the person). Never commit to the default branch. Then run the same command with `write` in place of `plan`, and read `git diff`.
 
    The plan changes the page shell, the TypeScript declaration and any Content-Security-Policy file. Those are the only
@@ -86,7 +86,7 @@ nobody can answer, stop and say what's missing.
    add nothing. If the repo has a `tsconfig.json`, also run `npx --no-install tsc --noEmit --incremental false`, because a
    cached build can pass over a type error.
 
-   If the build fails because of `<merle-feedback>` types, the fix is `merle-feedback.d.ts` in a folder the tsconfig
+   If the build fails because of `<rhesa-feedback>` types, the fix is `rhesa-feedback.d.ts` in a folder the tsconfig
    includes: move it there. Fix only what this change broke. If the build fails for another reason, leave it, say so, and
    don't commit.
 
@@ -118,19 +118,19 @@ nobody can answer, stop and say what's missing.
 
 ### /rhesa init deploy
 
-Only the deploy line, for a repo that has the feedback button already. Step 2, then a new branch (`git switch -c merle-deploy-line`, or
-`git switch -c merle-deploy-line-2` if that's taken), then step 9.
+Only the deploy line, for a repo that has the feedback button already. Step 2, then a new branch (`git switch -c rhesa-deploy-line`, or
+`git switch -c rhesa-deploy-line-2` if that's taken), then step 9.
 
 ### /rhesa init names
 
 Only when the person asks for it. It adds who the customer is, and `merle.yml`. Start from step 1, on a new branch
-(`git switch -c merle-customer-names`, or `git switch -c merle-customer-names-2` if that's taken), and add `--full` to
+(`git switch -c rhesa-customer-names`, or `git switch -c rhesa-customer-names-2` if that's taken), and add `--full` to
 `plan` and `write`. Then, for each todo:
 
-- **Your own sign-in.** Call `merleUser({ id, name, email })`, from the file the plan wrote, where the server already knows
+- **Your own sign-in.** Call `rhesaUser({ id, name, email })`, from the file the plan wrote, where the server already knows
   who is signed in, and give the result to the `user` attribute. On a page rendered on the server, put it straight on
-  `<merle-feedback user={…}>`. On a static page or a single-page app, add one small route next to the existing session
-  routes that answers the token as text (401 when signed out), and set it on `<merle-feedback>` once it's on the page.
+  `<rhesa-feedback user={…}>`. On a static page or a single-page app, add one small route next to the existing session
+  routes that answers the token as text (401 when signed out), and set it on `<rhesa-feedback>` once it's on the page.
 - **Clerk, Supabase, Auth0 or Firebase.** Pass the provider's own token as the todo says, with no server code. Signed out:
   no `user` at all.
 - **A server on Cloudflare Workers.** `node:crypto` needs `nodejs_compat` in its wrangler config. Check before relying on it.
@@ -180,7 +180,7 @@ the value.
 
 ## /rhesa doctor
 
-Check a deployed site. It needs the site's address from the arguments and the product id from `<merle-feedback>` in this
+Check a deployed site. It needs the site's address from the arguments and the product id from `<rhesa-feedback>` in this
 repo. Run this only when the person asks, after they've deployed:
 
 ```sh

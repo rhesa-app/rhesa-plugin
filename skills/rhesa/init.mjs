@@ -350,11 +350,11 @@ function serverOf(root, app, pkgs, files) {
   const e = (d) => (ts(d) ? 'ts' : 'js');
   switch (app.framework) {
     case 'nextjs':
-      return mk('nextjs', app.abs, `${src(app.abs)}lib/merle.${e(app.abs)}`);
+      return mk('nextjs', app.abs, `${src(app.abs)}lib/rhesa.${e(app.abs)}`);
     case 'remix':
-      return mk('remix', app.abs, `app/merle.server.${e(app.abs)}`);
+      return mk('remix', app.abs, `app/rhesa.server.${e(app.abs)}`);
     case 'sveltekit':
-      return mk('sveltekit', app.abs, `src/lib/server/merle.${e(app.abs)}`);
+      return mk('sveltekit', app.abs, `src/lib/server/rhesa.${e(app.abs)}`);
   }
   // A server package of its own (a monorepo's API), or a server inside the app's package.
   const api =
@@ -374,7 +374,7 @@ function serverOf(root, app, pkgs, files) {
     const isTs = entry ? /\.ts$/.test(entry) : ts(api.dir);
     const cjs = !isTs && api.pkg?.type !== 'module' && !(entry ?? '').endsWith('.mjs');
     return {
-      ...mk(kind, dir, `merle.${isTs ? 'ts' : cjs ? 'cjs' : 'js'}`),
+      ...mk(kind, dir, `rhesa.${isTs ? 'ts' : cjs ? 'cjs' : 'js'}`),
       entry: entry ? relative(root, entry) : null,
     };
   }
@@ -541,13 +541,13 @@ function boxLines(kind, o) {
     ...(o.name ? [`name="${attr(o.name)}"`] : []),
   ].join(' ');
   const src = `${o.endpoint}/button.js`;
-  if (kind === 'jsx') return [`<script type="module" src="${src}" async />`, `<merle-feedback ${a} />`];
+  if (kind === 'jsx') return [`<script type="module" src="${src}" async />`, `<rhesa-feedback ${a} />`];
   if (kind === 'astro')
     return [
       `<script is:inline type="module" src="${src}"></script>`,
-      `<merle-feedback ${a}></merle-feedback>`,
+      `<rhesa-feedback ${a}></rhesa-feedback>`,
     ];
-  return [`<script type="module" src="${src}"></script>`, `<merle-feedback ${a}></merle-feedback>`];
+  return [`<script type="module" src="${src}"></script>`, `<rhesa-feedback ${a}></rhesa-feedback>`];
 }
 
 /** Puts lines just before </body>, at the body's indent. */
@@ -600,40 +600,40 @@ export function allowHost(policy, host) {
 const SIGNER = {
   esm: (
     ts,
-  ) => `// Rhesa: who the signed-in customer is, for <merle-feedback user="…">. Server only: the secret never reaches
+  ) => `// Rhesa: who the signed-in customer is, for <rhesa-feedback user="…">. Server only: the secret never reaches
 // the browser. Set MERLE_IDENTITY_SECRET where your other server secrets live (Rhesa gives you the value).
 // The token is base64url(payload).base64url(HMAC-SHA256(secret, payload)); it lasts an hour, so sign one per page.
 import { createHmac } from 'node:crypto';
 
-export function merleUser(u${ts ? ': { id: string; name?: string; email?: string; company?: string; plan?: string }' : ''})${ts ? ': string | undefined' : ''} {
+export function rhesaUser(u${ts ? ': { id: string; name?: string; email?: string; company?: string; plan?: string }' : ''})${ts ? ': string | undefined' : ''} {
   const secret = process.env.MERLE_IDENTITY_SECRET;
   if (!secret) return undefined; // not set yet: the feedback button still works, without Your messages
   const payload = Buffer.from(JSON.stringify({ ...u, exp: Math.floor(Date.now() / 1000) + 3600 })).toString('base64url');
   return \`\${payload}.\${createHmac('sha256', secret).update(payload).digest('base64url')}\`;
 }
 `,
-  cjs: () => `// Rhesa: who the signed-in customer is, for <merle-feedback user="…">. Server only: the secret never reaches
+  cjs: () => `// Rhesa: who the signed-in customer is, for <rhesa-feedback user="…">. Server only: the secret never reaches
 // the browser. Set MERLE_IDENTITY_SECRET where your other server secrets live (Rhesa gives you the value).
 // The token is base64url(payload).base64url(HMAC-SHA256(secret, payload)); it lasts an hour, so sign one per page.
 const { createHmac } = require('node:crypto');
 
-function merleUser(u) {
+function rhesaUser(u) {
   const secret = process.env.MERLE_IDENTITY_SECRET;
   if (!secret) return undefined; // not set yet: the feedback button still works, without Your messages
   const payload = Buffer.from(JSON.stringify({ ...u, exp: Math.floor(Date.now() / 1000) + 3600 })).toString('base64url');
   return \`\${payload}.\${createHmac('sha256', secret).update(payload).digest('base64url')}\`;
 }
-module.exports = { merleUser };
+module.exports = { rhesaUser };
 `,
 };
 
-const JSX_TYPES = `// Rhesa's feedback button, <merle-feedback>, is a custom element: this tells TypeScript its attributes.
+const JSX_TYPES = `// Rhesa's feedback button, <rhesa-feedback>, is a custom element: this tells TypeScript its attributes.
 import 'react';
 
 declare module 'react' {
   namespace JSX {
     interface IntrinsicElements {
-      'merle-feedback': HTMLAttributes<HTMLElement> & {
+      'rhesa-feedback': HTMLAttributes<HTMLElement> & {
         product: string;
         endpoint?: string;
         name?: string;
@@ -685,7 +685,8 @@ export function plan(root, d, o) {
     );
   for (const file of d.app?.layouts ?? []) {
     const src = now(file) ?? '';
-    if (src.includes('<merle-feedback')) continue; // already there
+    // Already there, under either name: <merle-feedback> stays the same button on every site that has it.
+    if (/<(?:rhesa|merle)-feedback\b/.test(src)) continue;
     const kind =
       /\.(tsx|jsx)$/.test(file) || (/\.(js|ts)$/.test(file) && d.app.framework !== 'html')
         ? 'jsx'
@@ -696,18 +697,20 @@ export function plan(root, d, o) {
     if (next) edit(file, next, 'Loads the feedback button and places it once, before </body>.');
     else
       todos.push(
-        `${file} has no </body>: put <merle-feedback> where the app's root component renders (see ${DOCS}#button).`,
+        `${file} has no </body>: put <rhesa-feedback> where the app's root component renders (see ${DOCS}#button).`,
       );
   }
   if (d.app && !d.app.layouts.length)
     todos.push(
       `Found ${d.app.framework} in ${d.app.dir}, but not its page shell. Ask which file every page renders inside.`,
     );
-  if (d.typescript && d.app && /tsx|jsx/.test((d.app.layouts ?? []).join(' '))) {
+  // A page with the button under its old name already builds with its own declaration: none for the new name beside it.
+  const oldTag = (d.app?.layouts ?? []).some((f) => /<merle-feedback\b/.test(now(f) ?? ''));
+  if (d.typescript && d.app && !oldTag && /tsx|jsx/.test((d.app.layouts ?? []).join(' '))) {
     edit(
-      join(d.app.dir === '.' ? '' : d.app.dir, 'merle-feedback.d.ts'),
+      join(d.app.dir === '.' ? '' : d.app.dir, 'rhesa-feedback.d.ts'),
       JSX_TYPES,
-      'Tells TypeScript the attributes of <merle-feedback>.',
+      'Tells TypeScript the attributes of <rhesa-feedback>.',
     );
   }
 
@@ -748,8 +751,8 @@ export function plan(root, d, o) {
       const inPage = ['nextjs', 'remix', 'sveltekit'].includes(s.kind);
       todos.push(
         inPage
-          ? `Wire the customer: where ${d.app?.layouts[0] ?? 'the layout'} (or its loader) knows who is signed in, pass user={merleUser({ id, name, email })} to <merle-feedback>. Signed out: leave user off.`
-          : `Wire the customer: add a route to the server near ${s.entry ?? s.file} that answers the signed-in customer's merleUser({ id, name, email }) as text (401 when signed out), and on the page set it once it's there: document.querySelector('merle-feedback')?.setAttribute('user', token).`,
+          ? `Wire the customer: where ${d.app?.layouts[0] ?? 'the layout'} (or its loader) knows who is signed in, pass user={rhesaUser({ id, name, email })} to <rhesa-feedback>. Signed out: leave user off.`
+          : `Wire the customer: add a route to the server near ${s.entry ?? s.file} that answers the signed-in customer's rhesaUser({ id, name, email }) as text (401 when signed out), and on the page set it once it's there: document.querySelector('rhesa-feedback')?.setAttribute('user', token).`,
       );
       if (d.envExample) {
         const env = read(join(root, d.envExample)) ?? '';
@@ -786,7 +789,7 @@ export function plan(root, d, o) {
       firebase: 'On the page: user={await auth.currentUser?.getIdToken()}.',
     }[a.provider];
     todos.push(
-      `Wire the customer: pass the ${P} token to <merle-feedback user="…"> where the page knows the session. ${how}`,
+      `Wire the customer: pass the ${P} token to <rhesa-feedback user="…"> where the page knows the session. ${how}`,
     );
   }
 
@@ -876,7 +879,7 @@ export function write(root, p) {
 // `git commit *` would take `--amend` or `-a`. So the commit is made here, from the files the agent names, each checked.
 
 /** Rhesa's own branches, the ones SKILL.md switches to: /rhesa commits on these and nowhere else. */
-const BRANCH = /^merle-(feedback-button|deploy-line|customer-names)(-2)?$/;
+const BRANCH = /^rhesa-(feedback-button|deploy-line|customer-names)(-2)?$/;
 const git = (root, ...args) =>
   execFileSync('git', ['--literal-pathspecs', '-C', root, ...args], {
     encoding: 'utf8',
@@ -906,7 +909,7 @@ export function commitFiles(cwd, files) {
     branch = git(root, 'symbolic-ref', '--quiet', '--short', 'HEAD');
   } catch {}
   if (!BRANCH.test(branch))
-    return `Commit on a branch /rhesa made (merle-feedback-button, merle-deploy-line or merle-customer-names). This is ${branch || 'no branch'}.`;
+    return `Commit on a branch /rhesa made (rhesa-feedback-button, rhesa-deploy-line or rhesa-customer-names). This is ${branch || 'no branch'}.`;
   if (!files.length) return 'Name each file to commit.';
   const paths = [];
   for (const f of files) {

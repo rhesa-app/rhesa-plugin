@@ -9,7 +9,7 @@
       "name": "rhesa",
       "source": "./",
       "description": "Add Rhesa's feedback button to your app on a branch, and connect your coding agent to what customers report.",
-      "version": "0.2.1"
+      "version": "0.2.3"
     }
   ]
 }

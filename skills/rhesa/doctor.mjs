@@ -62,11 +62,12 @@ export async function doctor(o, f = fetch) {
   const page = await get(o.site, { headers: { accept: 'text/html' } });
   const html = page?.ok ? await page.text() : '';
   out.push(
-    html.includes('<merle-feedback')
+    // Either name: <merle-feedback> stays the same button on every site that has it.
+    /<(?:rhesa|merle)-feedback\b/.test(html)
       ? { ok: true, what: `The feedback button is on ${o.site}` }
       : {
           ok: null,
-          what: `No <merle-feedback> in ${o.site}'s HTML`,
+          what: `No <rhesa-feedback> in ${o.site}'s HTML`,
           fix: 'Fine if your app adds it in the browser; otherwise deploy the install change.',
         },
   );
