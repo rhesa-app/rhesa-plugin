@@ -35,7 +35,7 @@ const MACHINE_ANYWHERE =
 /** Claude Code's own words in a user turn. */
 const CLAUDE_SAYS = /^\s*\[Request interrupted by user/i;
 /** Rhesa's own notes, coming back as what the session read (session-hook.mjs noteText). */
-const MERLE_NOTE = /\(via (?:Rhesa|Merle)\)/; // either name: notes from before the rename (28 Nov 2026) too
+const RHESA_NOTE = /\(via Rhesa\)/;
 /**
  * Code: a fenced block of ``` or ~~~, three or more, opened anywhere (taking too much costs nothing) and closed only
  * by a line of its own of the same mark at least as long, else it runs to the end, so neither a longer outer fence nor
@@ -169,7 +169,7 @@ function ownWords(name, input) {
 const typedText = (blocks) => {
   if (
     blocks.some(
-      (t) => MACHINE.test(t) || MACHINE_ANYWHERE.test(t) || MERLE_NOTE.test(t) || CLAUDE_SAYS.test(t),
+      (t) => MACHINE.test(t) || MACHINE_ANYWHERE.test(t) || RHESA_NOTE.test(t) || CLAUDE_SAYS.test(t),
     )
   )
     return null;

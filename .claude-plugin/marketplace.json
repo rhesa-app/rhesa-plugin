@@ -1,15 +1,15 @@
 {
-  "name": "merle",
+  "name": "rhesa",
   "description": "Rhesa's plugin for Claude Code.",
   "owner": {
     "name": "Rhesa"
   },
   "plugins": [
     {
-      "name": "merle",
+      "name": "rhesa",
       "source": "./",
       "description": "Add Rhesa's feedback button to your app on a branch, and connect your coding agent to what customers report.",
-      "version": "0.1.258"
+      "version": "0.2.1"
     }
   ]
 }

@@ -15,7 +15,7 @@
  * local file, asks nothing of Rhesa, the network or the Keychain, and loads nothing it doesn't need, so it adds no wait
  * to a tool call. A pause file it can't look at counts as paused. Each refused tool is a line in the runner's log here.
  *
- * Its paths are the runner's (merle-runner.mjs HOME and LOG); tests/install/pause.test.ts holds them equal.
+ * Its paths are the runner's (rhesa-runner.mjs HOME and LOG); tests/install/pause.test.ts holds them equal.
  */
 import { createHash } from 'node:crypto';
 import {
@@ -50,19 +50,19 @@ for (const k of Object.keys(process.env)) {
 }
 
 /**
- * The runner's folder and logs on this system, as merle-runner.mjs placesOf has them (a test holds them equal): a Mac's
- * ~/Library, else ~/.local/state/merle (fixed, never $XDG_STATE_HOME). Its own copy, so this hook imports nothing but
+ * The runner's folder and logs on this system, as rhesa-runner.mjs placesOf has them (a test holds them equal): a Mac's
+ * ~/Library, else ~/.local/state/rhesa (fixed, never $XDG_STATE_HOME). Its own copy, so this hook imports nothing but
  * Node's own.
  */
 export function placesOf(platform = process.platform, _env = process.env, home = homedir()) {
   if (platform === 'darwin')
     return {
-      home: join(home, 'Library', 'Application Support', 'Merle'),
-      logs: join(home, 'Library', 'Logs', 'Merle'),
+      home: join(home, 'Library', 'Application Support', 'Rhesa'),
+      logs: join(home, 'Library', 'Logs', 'Rhesa'),
     };
   return {
-    home: join(home, '.local', 'state', 'merle'),
-    logs: join(home, '.local', 'state', 'merle', 'logs'),
+    home: join(home, '.local', 'state', 'rhesa'),
+    logs: join(home, '.local', 'state', 'rhesa', 'logs'),
   };
 }
 export const HOME = process.env.RHESA_RUNNER_HOME ?? process.env.MERLE_RUNNER_HOME ?? placesOf().home;

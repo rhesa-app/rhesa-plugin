@@ -3,12 +3,12 @@
  * Session reading at the end of a turn (docs/sessions.md, Session reading): Claude Code's Stop hook, in the background,
  * and its SessionEnd hook, which sends a session's last turn without waiting out the two minutes.
  *
- * Only while reading is on (merle-runner `reading on`: a signed "reading-on" ask on file) and the session's folder is
+ * Only while reading is on (rhesa-runner `reading on`: a signed "reading-on" ask on file) and the session's folder is
  * allowed and not left out. It reads the session's own record from where it last stopped, keeps only entries written
  * since reading was on and in a folder it reads, applies the allowlist (runner/reading.mjs), scrubs every line with
  * Rhesa's own scrubber, caps the send at 8 KB, and sends it with the Mac's token at most once every two minutes per
- * session. Each send is a line in ~/Library/Logs/Merle/reading.jsonl (a hash, bytes and counts, never the words); the
- * words stay in `reading/<session>.last` for `merle-runner reading show`. A send Rhesa doesn't take waits two minutes
+ * session. Each send is a line in ~/Library/Logs/Rhesa/reading.jsonl (a hash, bytes and counts, never the words); the
+ * words stay in `reading/<session>.last` for `rhesa-runner reading show`. A send Rhesa doesn't take waits two minutes
  * and goes again from the same place; one Rhesa says it doesn't take at all (404) is passed over, with every turn of the
  * hour after it, or until reading is signed afresh.
  *
@@ -33,8 +33,8 @@ import {
 import { homedir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { READ_DIR, readingLeftOut, readingLog, readingSince, tellOff } from '../runner/merle-runner.mjs';
 import { entriesOf, extract, render } from '../runner/reading.mjs';
+import { READ_DIR, readingLeftOut, readingLog, readingSince, tellOff } from '../runner/rhesa-runner.mjs';
 import { allowedSince, api, ready, unhookedHere } from './session-hook.mjs';
 
 // Each setting under either name, Rhesa's or Merle's as it was until 28 Nov 2026: one set both ways that disagrees stops

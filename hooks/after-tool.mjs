@@ -25,27 +25,27 @@ for (const k of Object.keys(process.env)) {
 }
 
 /**
- * The runner's folder and logs on this system, as merle-runner.mjs placesOf has them (a test holds them equal): a Mac's
- * ~/Library, else ~/.local/state/merle (fixed, never $XDG_STATE_HOME). Its own copy, so this hook imports nothing but
+ * The runner's folder and logs on this system, as rhesa-runner.mjs placesOf has them (a test holds them equal): a Mac's
+ * ~/Library, else ~/.local/state/rhesa (fixed, never $XDG_STATE_HOME). Its own copy, so this hook imports nothing but
  * Node's own.
  */
 export function placesOf(platform = process.platform, _env = process.env, home = homedir()) {
   if (platform === 'darwin')
     return {
-      home: join(home, 'Library', 'Application Support', 'Merle'),
-      logs: join(home, 'Library', 'Logs', 'Merle'),
+      home: join(home, 'Library', 'Application Support', 'Rhesa'),
+      logs: join(home, 'Library', 'Logs', 'Rhesa'),
     };
   return {
-    home: join(home, '.local', 'state', 'merle'),
-    logs: join(home, '.local', 'state', 'merle', 'logs'),
+    home: join(home, '.local', 'state', 'rhesa'),
+    logs: join(home, '.local', 'state', 'rhesa', 'logs'),
   };
 }
 const HOME = process.env.RHESA_RUNNER_HOME ?? process.env.MERLE_RUNNER_HOME ?? placesOf().home;
-/** Rhesa's own app hosts, as merle-runner.mjs PROD_URLS: hellomerle.com's, and rhesa.app's during the move. */
+/** Rhesa's own app hosts, as rhesa-runner.mjs PROD_URLS: hellomerle.com's, and rhesa.app's during the move. */
 export const PROD_URLS = ['https://app.hellomerle.com', 'https://app.rhesa.app'];
 /**
  * This Mac's own folder only with Rhesa's own app hosts: a hook run for any other Rhesa (a test) with no folder of its
- * own writes nothing (the P0 of 22 Nov; merle-runner.mjs homeRefusal).
+ * own writes nothing (the P0 of 22 Nov; rhesa-runner.mjs homeRefusal).
  */
 const OFF =
   (process.env.RHESA_RUNNER_HOME ?? process.env.MERLE_RUNNER_HOME) === undefined &&

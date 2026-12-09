@@ -2,7 +2,7 @@
 // deploy it reminds the agent of the rule: tell Rhesa only about a production deploy you ran yourself. It sends nothing,
 // reads no token and never fails: a skill's duty is easy to miss, and a reminder at the right moment is cheap. Whether it
 // was production is the agent's call: the words of a command can't say.
-import { runsDeploy } from '../skills/merle/deploys.mjs';
+import { runsDeploy } from '../skills/rhesa/deploys.mjs';
 
 let input = '';
 process.stdin.on('data', (d) => {

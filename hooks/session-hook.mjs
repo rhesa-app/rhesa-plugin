@@ -10,13 +10,13 @@
  *              written to stderr and the hook exits 2, which wakes the session. Codex and Cursor have no such hook.
  *   waiting    Claude Code's Notification hook on a permission prompt: tells Rhesa the session waits at the Mac, with
  *              the tool's name and nothing else. after-tool.mjs says when it moved on (`answered`).
- *   unhook <id>      /merle unhook: notes stop reaching this session.
+ *   unhook <id>      /rhesa unhook: notes stop reaching this session.
  *   signing on|off   Whether this Mac takes only notes signed with the passkey it pinned.
  *
- * Every call dials out to Rhesa with the paired Mac's token from the Keychain (merle-runner.mjs); nothing listens. A Mac
- * that isn't paired, or a folder that `merle-runner allow` didn't allow, does nothing and says nothing. A note for
+ * Every call dials out to Rhesa with the paired Mac's token from the Keychain (rhesa-runner.mjs); nothing listens. A Mac
+ * that isn't paired, or a folder that `rhesa-runner allow` didn't allow, does nothing and says nothing. A note for
  * another session or another Mac, out of date, or not signed when it must be, is refused and logged. Each note, taken or
- * refused, is a line in ~/Library/Logs/Merle/notes.jsonl, and a Mac that can't write that line takes none.
+ * refused, is a line in ~/Library/Logs/Rhesa/notes.jsonl, and a Mac that can't write that line takes none.
  *
  * Nothing here answers a permission prompt: the only output is words for Claude, labelled as the founder's.
  */
@@ -61,7 +61,7 @@ import {
   signedFor,
   signingRequired,
   staleLine,
-} from '../runner/merle-runner.mjs';
+} from '../runner/rhesa-runner.mjs';
 
 // Each setting under either name, Rhesa's or Merle's as it was until 28 Nov 2026: one set both ways that disagrees stops
 // here, before anything is read, so a harness's MERLE_* never loses to a RHESA_* left in the shell.
@@ -199,7 +199,7 @@ const readInput = () => {
     return {};
   }
 };
-/** The coding agents besides Claude Code whose hooks run this script (merle-runner hooks codex|cursor). */
+/** The coding agents besides Claude Code whose hooks run this script (rhesa-runner hooks codex|cursor). */
 const OTHER_CLIENTS = ['codex', 'cursor'];
 /**
  * The machine this hook runs on, for Rhesa's record of where the session runs (docs/reach.md): from the computer's own
@@ -221,7 +221,7 @@ const git = (cwd, args) => {
 };
 export const allowed = (cwd) => !!repoFor(cwd);
 /**
- * Since when the folder is allowed (`merle-runner allow` writes `at`), or null when it isn't: what was written in it
+ * Since when the folder is allowed (`rhesa-runner allow` writes `at`), or null when it isn't: what was written in it
  * before then is never read. A folder allowed before allow wrote `at` counts from 0 (that was before reading existed).
  */
 export const allowedSince = (cwd) => {
@@ -303,7 +303,7 @@ const saveLocal = (short, v) => {
   writeFileSync(tmp, JSON.stringify({ ...local(short), ...v }), { mode: 0o600 });
   renameSync(tmp, to);
 };
-/** Unhooked here (/merle unhook): it takes nothing, whatever Rhesa says, until it's hooked up here again. */
+/** Unhooked here (/rhesa unhook): it takes nothing, whatever Rhesa says, until it's hooked up here again. */
 export const unhookedHere = (input) => local(shortOf(input.session_id)).unhooked === true;
 const ratchet = (signed) => {
   if (signed !== true || required()) return;
@@ -417,7 +417,7 @@ export function noteText(note, { short, worktree, host, signed, prompts }) {
     ...(refs.length
       ? [
           '',
-          `Linked: ${refs.join(', ')}. Read ${refs.length > 1 ? 'them' : 'it'} with get_request on the merle MCP server.`,
+          `Linked: ${refs.join(', ')}. Read ${refs.length > 1 ? 'them' : 'it'} with get_request on the rhesa MCP server.`,
         ]
       : []),
     '',
@@ -483,7 +483,7 @@ export const ready = (input) => {
   if (!pin?.token || !pin.origin || !pin.runner) return null;
   return allowed(input.cwd) ? pin : null;
 };
-/** Checks the session in, and keeps its id on the Mac, so /merle unhook finds it however it first checked in. */
+/** Checks the session in, and keeps its id on the Mac, so /rhesa unhook finds it however it first checked in. */
 const checkin = (pin, input, event, client) =>
   postCheckin(pin, input, event, client).then(async (r) => {
     // Its folder too, kept here only: the runner checks reading's folder rules again before a name leaves.
@@ -633,7 +633,7 @@ async function start(input, client) {
         published: r.published,
         hooksSha: sum.sha,
         hookBytes: sum.files.get(join('hooks', 'session-hook.mjs')),
-        runnerBytes: sum.files.get(join('runner', 'merle-runner.mjs')),
+        runnerBytes: sum.files.get(join('runner', 'rhesa-runner.mjs')),
       });
     } catch {}
   if (!r.hooked) return 0;
@@ -718,11 +718,10 @@ async function waiting(input) {
   });
   return 0;
 }
-/** post_update however it is installed: `mcp__merle__…`, `mcp__plugin_merle_merle__…`, a server renamed. */
+/** post_update however it is installed: `mcp__rhesa__…`, `mcp__plugin_rhesa_rhesa__…`, a server renamed. */
 export const POST_UPDATE = /^mcp__[A-Za-z0-9_-]+__post_update$/;
 /** post_update's own block for an ask (copy-mcp.ts `MCP.said.ask`): the id, then Rhesa's short fixed sentence. */
-// Either name (the rename to Rhesa, 28 Nov 2026): Rhesa may say it either way while older hooks are out.
-const ASK_BLOCK = /^(?:Rhesa|Merle) ask (k-[a-z]{10}): [^\n]{1,100}$/;
+const ASK_BLOCK = /^Rhesa ask (k-[a-z]{10}): [^\n]{1,100}$/;
 /**
  * Where an agent's ask was made (after-tool.mjs, after post_update): the ask id Rhesa put in the tool's own answer, and
  * Claude Code's id for this session, go to Rhesa with this Mac's token, so a person's answer comes back here only.
@@ -1028,7 +1027,7 @@ async function wait(input) {
   }
 }
 
-/** /merle unhook and /merle hookup: this session in Rhesa, by its id, with this Mac's token. */
+/** /rhesa unhook and /rhesa hookup: this session in Rhesa, by its id, with this Mac's token. */
 async function hook(what, short) {
   if (!SHORT_ID.test(String(short))) {
     console.log(
@@ -1063,7 +1062,7 @@ async function hook(what, short) {
   if (what === 'hookup') saveLocal(short, { unhooked: false });
   console.log(
     what === 'unhook'
-      ? `Unhooked session ${short}. Notes from Rhesa no longer reach it. To hook it up again, run /merle hookup here.`
+      ? `Unhooked session ${short}. Notes from Rhesa no longer reach it. To hook it up again, run /rhesa hookup here.`
       : `Hooked up session ${short} again. Notes from Rhesa reach it.`,
   );
   return 0;
@@ -1375,7 +1374,7 @@ async function permission(input) {
 }
 
 async function main([cmd, arg]) {
-  // Nothing from a folder someone else could change (merle-runner.mjs checkFolder): such a hook does nothing at all.
+  // Nothing from a folder someone else could change (rhesa-runner.mjs checkFolder): such a hook does nothing at all.
   try {
     checkFolder(HOME);
   } catch {
@@ -1384,7 +1383,7 @@ async function main([cmd, arg]) {
   switch (cmd) {
     case 'start':
     case 'next-note': {
-      // No word after it: Claude Code's plugin. Codex or Cursor: merle-runner hooks wrote it. Anything else does nothing.
+      // No word after it: Claude Code's plugin. Codex or Cursor: rhesa-runner hooks wrote it. Anything else does nothing.
       if (arg !== undefined && !OTHER_CLIENTS.includes(arg)) return 0;
       const raw = readInput();
       // Claude Code's field: another client's input with the same name never holds back the session's note.

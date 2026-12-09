@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Rhesa's installer helper, for /merle init (SKILL.md next to this file). It runs in your own repo, so it is plain
+// Rhesa's installer helper, for /rhesa init (SKILL.md next to this file). It runs in your own repo, so it is plain
 // JavaScript with no dependencies (any Node 18+).
 //
 //   node init.mjs detect [dir]                          what the repo is: framework, layout, sign-in, GitHub, site, CSP
@@ -858,7 +858,7 @@ function prOf(d, o, changes, secrets, name) {
     `- The feedback button loads from ${o.endpoint}.`,
     '',
     '### Check it',
-    `After deploying, \`/merle doctor ${d.sites[0]?.url ?? 'https://<your site>'}\` checks it end to end and files nothing.`,
+    `After deploying, \`/rhesa doctor ${d.sites[0]?.url ?? 'https://<your site>'}\` checks it end to end and files nothing.`,
   ];
   return { title: `Add Rhesa's feedback button${name ? ` to ${name}` : ''}`, body: lines.join('\n') };
 }
@@ -875,7 +875,7 @@ export function write(root, p) {
 // The skill may run git only in exact forms (SKILL.md's allowed-tools): `git add *` would take `-A` or `.`, and
 // `git commit *` would take `--amend` or `-a`. So the commit is made here, from the files the agent names, each checked.
 
-/** Rhesa's own branches, the ones SKILL.md switches to: /merle commits on these and nowhere else. */
+/** Rhesa's own branches, the ones SKILL.md switches to: /rhesa commits on these and nowhere else. */
 const BRANCH = /^merle-(feedback-button|deploy-line|customer-names)(-2)?$/;
 const git = (root, ...args) =>
   execFileSync('git', ['--literal-pathspecs', '-C', root, ...args], {
@@ -906,7 +906,7 @@ export function commitFiles(cwd, files) {
     branch = git(root, 'symbolic-ref', '--quiet', '--short', 'HEAD');
   } catch {}
   if (!BRANCH.test(branch))
-    return `Commit on a branch /merle made (merle-feedback-button, merle-deploy-line or merle-customer-names). This is ${branch || 'no branch'}.`;
+    return `Commit on a branch /rhesa made (merle-feedback-button, merle-deploy-line or merle-customer-names). This is ${branch || 'no branch'}.`;
   if (!files.length) return 'Name each file to commit.';
   const paths = [];
   for (const f of files) {

@@ -9,7 +9,7 @@ You need a Rhesa product. [Sign in](https://app.rhesa.app/signin), add one, and 
 Your coding agent installs it when it connects to Rhesa (https://rhesa.app/agents.md). By hand, in a terminal:
 
 ```sh
-claude plugin install merle --marketplace rhesa-app/merle-plugin
+claude plugin install rhesa --marketplace rhesa-app/rhesa-plugin
 ```
 
 It adds the marketplace and installs the plugin in one step. New Claude Code sessions load it.
@@ -19,15 +19,15 @@ It adds the marketplace and installs the plugin in one step. New Claude Code ses
 Each new Rhesa publishes a newer version of this plugin. From a shell:
 
 ```sh
-claude plugin marketplace update merle
-claude plugin update merle@merle
+claude plugin marketplace update rhesa
+claude plugin update rhesa@rhesa
 ```
 
 Then start a new Claude Code session: one already open keeps the copy it started with. If Rhesa asks you to sign again for
 your helpers' names and tasks, run this on that Mac, after updating the runner if Rhesa says it's behind:
 
 ```sh
-node "$HOME/Library/Application Support/Merle/runner/merle-runner.mjs" reading on
+node "$HOME/Library/Application Support/Rhesa/runner/rhesa-runner.mjs" reading on
 ```
 
 Reading itself goes on meanwhile. A session's page in Rhesa says "Update Rhesa on that machine." when its plugin is
@@ -38,7 +38,7 @@ older than the published one.
 Open Claude Code in your repo, with everything committed, and run:
 
 ```
-/merle init your-product "Your product"
+/rhesa init your-product "Your product"
 ```
 
 It reads the repo and finds the layout every page shares. On a new branch it adds the two lines, the TypeScript declaration
@@ -49,20 +49,20 @@ It pushes nothing. Read the commit, merge it and deploy. Rhesa takes messages on
 so check Settings → your product → Your site and button lists yours. After deploying, this checks the install and files nothing:
 
 ```
-/merle doctor https://your-site.example
+/rhesa doctor https://your-site.example
 ```
 
 Tested on Vite with React and on Next.js. It also knows Astro, SvelteKit, Remix and plain HTML.
 
-To add customers' names later, run `/merle init names`.
+To add customers' names later, run `/rhesa init names`.
 
 ## Tell Rhesa when a fix is live
 
-Rhesa waits for the deploy, then asks customers if the fix works. `/merle init` finds your deploy command in
+Rhesa waits for the deploy, then asks customers if the fix works. `/rhesa init` finds your deploy command in
 `package.json`, a deploy script or a workflow, and offers to add one line after it. It changes nothing unless you say yes,
 and the line can't fail your deploy. Vercel and Netlify deploying from Git, and GitHub Actions environments, tell GitHub already, so
 it adds nothing there. A workflow gets the line only for runs your team starts: a push to the default branch or a tag, a release or a manual run. Make the token in Rhesa, in Settings → your product → More → Deploys, and save it as `MERLE_DEPLOY_TOKEN` where the deploy runs. For a repo that
-has the feedback button already, run `/merle init deploy`.
+has the feedback button already, run `/rhesa init deploy`.
 
 An agent that deploys can say so itself, with `report_deploy`, if its token may. The plugin also has a hook: after a Bash
 command that looks like a deploy, it reminds the agent to call the tool only if that went to production and worked. The
@@ -74,17 +74,17 @@ The quickest way: send your agent "Connect this project to Rhesa by following ht
 asks Rhesa for a code, you approve it in Rhesa, and the token goes into the Keychain. Or, from this plugin:
 
 ```
-/merle connect
+/rhesa connect
 ```
 
 It walks you through making a token in Rhesa's Settings, then adding this line in a separate terminal:
 
 ```sh
-claude mcp add --transport http merle https://app.rhesa.app/mcp --header "Authorization: Bearer <token>"
+claude mcp add --transport http rhesa https://app.rhesa.app/mcp --header "Authorization: Bearer <token>"
 ```
 
 The token lands in your own `~/.claude.json`, for that folder only. It stays out of the repo. Keep it out of the chat too, since
-Claude Code saves the transcript. If `MERLE_TOKEN` is set in your environment, `/merle connect` runs the line itself and
+Claude Code saves the transcript. If `RHESA_TOKEN` is set in your environment, `/rhesa connect` runs the line itself and
 never sees the value.
 
 Your agent can read requests, add a note and tie its pull request to a request. It can't reach a customer, close a request or
@@ -93,14 +93,14 @@ change a setting.
 ## Notes from Rhesa to your running sessions
 
 On a Mac paired with Rhesa's runner (its `pair` opens Rhesa with the code filled in; [install steps](https://rhesa.app/coding-agents#runner)), the plugin hooks up each Claude Code session in a folder you
-allowed with the runner's `allow` command (`node "$HOME/Library/Application Support/Merle/runner/merle-runner.mjs" allow . --product <product id>`,
+allowed with the runner's `allow` command (`node "$HOME/Library/Application Support/Rhesa/runner/rhesa-runner.mjs" allow . --product <product id>`,
 in the repo's folder; the product id is the first line of the product's page in Rhesa's Settings). On Rhesa's Agents page you then see each
 session's state and send it a note, or Approve its work, and the session picks the note up itself: at the end of its turn, or, if it's idle, a hook waiting in
 the background wakes it. The hooks only dial out to Rhesa with the Mac's token from the Keychain; nothing listens on the
 Mac. A note reaches only the session it's addressed to, arrives labelled as the founder's word, and is logged in Rhesa
-and in `~/Library/Logs/Merle/notes.jsonl`. It can't approve a tool call: permission prompts still ask on the Mac.
+and in `~/Library/Logs/Rhesa/notes.jsonl`. It can't approve a tool call: permission prompts still ask on the Mac.
 
-`/merle unhook` stops notes reaching a session; so does Unhook in Rhesa. On a Mac that isn't paired, the hooks do
+`/rhesa unhook` stops notes reaching a session; so does Unhook in Rhesa. On a Mac that isn't paired, the hooks do
 nothing.
 
 ## Reports can be forged

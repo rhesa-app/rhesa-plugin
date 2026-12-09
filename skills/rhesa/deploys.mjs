@@ -1,4 +1,4 @@
-// The deploy line for /merle init, and the deploy commands the plugin's hook watches for. Plain JavaScript with no
+// The deploy line for /rhesa init, and the deploy commands the plugin's hook watches for. Plain JavaScript with no
 // dependencies, so it runs in any team's repo. It reads the repo and plans; it writes only through writeDeploy, which
 // the skill runs once the person has said yes.
 import { spawnSync } from 'node:child_process';

@@ -1,4 +1,4 @@
-// `/merle doctor`: checks a deployed product end to end, the way a customer's browser reaches it (Node 18+).
+// `/rhesa doctor`: checks a deployed product end to end, the way a customer's browser reaches it (Node 18+).
 // Run: node doctor.mjs --product your-product --site https://your-site.example [--endpoint <Rhesa's address>]
 // With MERLE_IDENTITY_SECRET set it also signs a test customer and checks the edge accepts the token; with
 // MERLE_TEST_TOKEN (a provider JWT copied from the browser) it checks that instead. Neither is ever printed.
