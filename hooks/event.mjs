@@ -346,24 +346,6 @@ export async function spool(fact, cwd) {
 }
 
 /**
- * What reading.jsonl keeps of an agent's name that left (docs/sessions.md, Session reading): that one did, its
- * session's short id, its hash and its length, never the words, so the person can see words left the Mac.
- */
-export function nameLog(fact, log) {
-  for (const [event, words] of [
-    ['agent_name', fact?.agent?.name],
-    ['agent_task', fact?.agent?.task],
-  ])
-    if (typeof words === 'string' && words)
-      log({
-        event,
-        session: shortOf(fact.session),
-        sha256: createHash('sha256').update(words).digest('hex'),
-        chars: words.length,
-      });
-}
-
-/**
  * The Agent calls a session made whose helper hasn't started yet, on this Mac only (`pending/<short id>.json`, its
  * owner's alone): each call's id, when, and its one-line task only while reading may send it. Read and written under a
  * lock made with O_EXCL (`.lock`), so two calls at once never lose one; a hook that can't take the lock leaves a mark
@@ -499,9 +481,11 @@ export function taskFor(session, now) {
 }
 
 /**
- * The fact for a hook's input, with its agent's name (and, on its start, its task) only while this Mac reads its
- * sessions (`r`, the runner) and only once its line in reading.jsonl is written: a log it can't write, and no words go
- * (as reading does), and only under a reading-on signed beside words that name both (`readingHelpers`).
+ * The fact for a hook's input, with its agent's name (and, on its start, its task) only while reading isn't stopped at
+ * this machine (`r`, the runner), its folder isn't left out, and Rhesa last said it reads this session (review M4: a
+ * session it doesn't read holds and spools none). Whether it still does is Rhesa's switch (the founder, 11 Dec 2026):
+ * the runner asks before the batch leaves, takes off every name and task of a session Rhesa doesn't read, or written
+ * before, and logs in reading.jsonl only what leaves.
  */
 export function namedFact(input, now, r) {
   // A runner that can't say (it refuses this folder, its Keychain won't read): off, and the call is still held.
@@ -512,8 +496,10 @@ export function namedFact(input, now, r) {
       return false;
     }
   };
-  // Names and tasks alike, only under a reading-on signed beside words that name them (readingHelpers).
-  const names = !!r && asks(() => r.readingHelpers() && !r.readingLeftOut(input?.cwd));
+  // Names and tasks alike, only while this machine doesn't stop reading and the folder isn't left out.
+  const names =
+    !!r &&
+    asks(() => !r.readingStopped() && !r.readingLeftOut(input?.cwd) && r.readingSeen(input?.session_id));
   const event = input?.hook_event_name;
   // Nothing is held while this Mac doesn't read: a failed call only lets go of one held while it did.
   if (isAgentCall(input) && ((names && event === 'PreToolUse') || event === 'PostToolUseFailure'))
@@ -527,22 +513,14 @@ export function namedFact(input, now, r) {
     try {
       held = taskFor(input.session_id, now);
     } catch {}
-  // Only a task held since reading last went on here: one captured before an off and on again never goes.
+  // Only a task held since this machine's stop was last lifted: one captured before an off and on again never goes.
   let since = null;
   if (held)
     try {
-      since = r.helpersSince();
+      since = r.readingLocal();
     } catch {}
   const task = held && Number.isSafeInteger(since) && held.at >= since ? held.task : '';
-  const fact = factOf(input, now, { names, task });
-  if (fact?.agent?.name || fact?.agent?.task)
-    try {
-      nameLog(fact, r.readingLog);
-    } catch {
-      delete fact.agent.name;
-      delete fact.agent.task;
-    }
-  return fact;
+  return factOf(input, now, { names, task });
 }
 
 if (!OFF && process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

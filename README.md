@@ -23,15 +23,15 @@ claude plugin marketplace update rhesa
 claude plugin update rhesa@rhesa
 ```
 
-Then start a new Claude Code session: one already open keeps the copy it started with. If Rhesa asks you to sign again for
-your helpers' names and tasks, run this on that Mac, after updating the runner if Rhesa says it's behind:
+Then start a new Claude Code session: one already open keeps the copy it started with. A session's page in Rhesa says
+"Update Rhesa on that machine." when its plugin is older than the published one.
+
+Rhesa reads a session only once you turn reading on for it in Rhesa: Agents, then the session, then "Rhesa reads this
+session". There's nothing to type at the machine. To stop it all there, whatever Rhesa says:
 
 ```sh
-node "$HOME/Library/Application Support/Rhesa/runner/rhesa-runner.mjs" reading on
+node "$HOME/Library/Application Support/Rhesa/runner/rhesa-runner.mjs" reading off
 ```
-
-Reading itself goes on meanwhile. A session's page in Rhesa says "Update Rhesa on that machine." when its plugin is
-older than the published one.
 
 ## Add the feedback button
 

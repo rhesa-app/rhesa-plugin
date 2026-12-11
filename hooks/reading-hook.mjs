@@ -3,14 +3,15 @@
  * Session reading at the end of a turn (docs/sessions.md, Session reading): Claude Code's Stop hook, in the background,
  * and its SessionEnd hook, which sends a session's last turn without waiting out the two minutes.
  *
- * Only while reading is on (rhesa-runner `reading on`: a signed "reading-on" ask on file) and the session's folder is
- * allowed and not left out. It reads the session's own record from where it last stopped, keeps only entries written
- * since reading was on and in a folder it reads, applies the allowlist (runner/reading.mjs), scrubs every line with
- * Rhesa's own scrubber, caps the send at 8 KB, and sends it with the Mac's token at most once every two minutes per
- * session. Each send is a line in ~/Library/Logs/Rhesa/reading.jsonl (a hash, bytes and counts, never the words); the
- * words stay in `reading/<session>.last` for `rhesa-runner reading show`. A send Rhesa doesn't take waits two minutes
- * and goes again from the same place; one Rhesa says it doesn't take at all (404) is passed over, with every turn of the
- * hour after it, or until reading is signed afresh.
+ * Only while the session's switch is on in Rhesa (the founder, 11 Dec 2026: Rhesa says so, and since when, with no words
+ * sent), reading isn't stopped at this machine (`rhesa-runner reading off`) and the session's folder is allowed and not
+ * left out. It reads the session's own record from where it last stopped, keeps only entries written since the later
+ * of the two and in a folder it reads, applies the allowlist (runner/reading.mjs), scrubs every line with Rhesa's own
+ * scrubber, caps the send at 8 KB, and sends it with the machine's token at most once every two minutes per session.
+ * Each send is a line in ~/Library/Logs/Rhesa/reading.jsonl (a hash, bytes and counts, never the words); the words stay
+ * in `reading/<session>.last` for `rhesa-runner reading show`. A send Rhesa doesn't take waits two minutes and goes
+ * again from the same place; a session Rhesa doesn't read now (410) has its place moved to the end, and is asked again
+ * in two minutes; one Rhesa says it doesn't take at all (404) is passed over, with every turn of the hour after it.
  *
  * While reading is off, the folder isn't read or the session is unhooked, its place in the record moves to the end, so nothing written then
  * leaves later. It prints nothing: a Stop hook's output can steer the session, and this one never does.
@@ -34,7 +35,15 @@ import { homedir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { entriesOf, extract, render } from '../runner/reading.mjs';
-import { READ_DIR, readingLeftOut, readingLog, readingSince, tellOff } from '../runner/rhesa-runner.mjs';
+import {
+  forgetSeen,
+  READ_DIR,
+  readingLeftOut,
+  readingLocal,
+  readingLog,
+  seenSince,
+  tellOff,
+} from '../runner/rhesa-runner.mjs';
 import { allowedSince, api, ready, unhookedHere } from './session-hook.mjs';
 
 // Each setting under either name, Rhesa's or Merle's as it was until 28 Nov 2026: one set both ways that disagrees stops
@@ -49,7 +58,7 @@ for (const k of Object.keys(process.env)) {
 
 /** At most one send per session in this long; a send Rhesa didn't take waits as long. */
 export const EVERY_MS = 2 * 60_000;
-/** Rhesa doesn't take reading at all (it answered 404): look again in an hour, or once reading is signed afresh. */
+/** Rhesa doesn't take reading at all (it answered 404): look again in an hour. */
 const CLOSED_MS = 60 * 60_000;
 /** A turn's new lines are read up to this many bytes at once; the rest waits for the next turn. */
 export const READ_MAX =
@@ -199,7 +208,7 @@ export function locked(session, fn) {
  * One turn's end (`last`: the session ended, so its last turn goes without waiting out the two minutes). Returns what it
  * did, for the tests: `off`, `busy`, `wait`, `nothing`, `unreadable`, `sent` or `failed`.
  */
-export async function readTurn(input, now = Date.now(), last = false) {
+export async function readTurn(input, now = Date.now(), last = false, clock = () => Date.now()) {
   const path = recordOf(input);
   const pin = ready(input);
   if (!path) return 'off';
@@ -218,22 +227,58 @@ export async function readTurn(input, now = Date.now(), last = false) {
     await tellOff().catch(() => false);
     const st = stateOf(input.session_id);
     const head = headOf(path);
-    const since = readingSince(pin);
-    if (since === null || readingLeftOut(input.cwd)) {
-      // Not read now: the place moves to the end, so nothing written while off leaves when it's on again.
-      save(input.session_id, { ...st, offset: statSync(path).size, head });
+    const local = readingLocal();
+    // Not read now: the place moves to the end, so nothing written meanwhile leaves later.
+    const toEnd = (more = {}) =>
+      save(input.session_id, { ...st, ...more, offset: statSync(path).size, head });
+    if (local === null || readingLeftOut(input.cwd)) {
+      toEnd();
       return 'off';
     }
-    // The next look waits two minutes after a send or a failure, an hour after Rhesa said it takes none. A time ahead
-    // of now (a clock set back) counts as long past.
+    // The next look waits two minutes after a send, a failure or a session Rhesa doesn't read now, an hour after Rhesa
+    // said it takes none. A time ahead of now (a clock set back) counts as long past.
     const after = (t, ms) => typeof t === 'number' && t <= now && now - t < ms;
-    // That hour's turns are passed over, as the first was: each one's end moves its place on. A 404 from before reading was
-    // turned on (signed afresh since) says nothing of now.
-    if (after(st.closedAt, CLOSED_MS) && st.closedAt >= since) {
-      save(input.session_id, { ...st, offset: statSync(path).size, head });
+    // That hour's turns, and those two minutes', are passed over as the first was: each one's end moves its place on.
+    if (after(st.closedAt, CLOSED_MS) || after(st.offAt, EVERY_MS)) {
+      toEnd();
       return 'wait';
     }
     if (!last && (after(st.sentAt, EVERY_MS) || after(st.failedAt, EVERY_MS))) return 'wait';
+    /**
+     * Rhesa's word, with no words sent, on whether it reads this session now and since when (its switch); 'gone' (410:
+     * off there, unhooked, or after a gap), 'closed' (404), or 'failed' (anything else: two minutes, same place).
+     */
+    const ask = async () => {
+      try {
+        const got = await api(
+          pin,
+          '/v1/runner/hook/reading',
+          { method: 'POST', body: JSON.stringify({ session: input.session_id, ready: true }) },
+          READ_WAIT_MS,
+        );
+        return got?.ready === true && Number.isSafeInteger(got.since) && got.since > 0 ? got.since : 'failed';
+      } catch (err) {
+        if (unhookedHere(input)) return 'gone';
+        return err?.status === 404 ? 'closed' : err?.status === 410 ? 'gone' : 'failed';
+      }
+    };
+    const said = await ask();
+    // When the answer landed, read from this machine's clock after it did: the first-heard time starts then (second
+    // pass 2; the second security pass, 1025-1).
+    const heardAt = clock();
+    if (said === 'gone' || said === 'closed') {
+      // Not read now: nothing of it is held here either, and a later on starts its clock anew.
+      forgetSeen(input.session_id);
+      toEnd(said === 'closed' ? { closedAt: now } : { offAt: now });
+      return 'off';
+    }
+    if (said === 'failed') {
+      save(input.session_id, { ...st, head, failedAt: now });
+      return 'failed';
+    }
+    // From the latest of when its switch went on in Rhesa, when this machine's own stop was last lifted, and when this
+    // machine first heard it is read, by its own clock (review L2: a clock running ahead never sends what came before).
+    const since = Math.max(said, local, seenSince(input.session_id, said, heardAt));
     const from =
       Number.isSafeInteger(st.offset) && st.head === head && st.offset <= statSync(path).size ? st.offset : 0;
     const { text, next, skipped } = newLines(path, from);
@@ -260,42 +305,39 @@ export async function readTurn(input, now = Date.now(), last = false) {
     };
     const x = extract(entries, keepIt);
     const dropped = x.dropped + bad + (skipped ? 1 : 0);
-    // As it was when the record was read: the same on, and no folder it read from left out or no longer allowed since.
+    // As it was when the record was read: the same stop here, and no folder it read from left out or no longer allowed.
     const holds = () =>
-      readingSince(pin) === since &&
+      readingLocal() === local &&
       !readingLeftOut(input.cwd) &&
       [...folders].every(([f, at]) => at === null || (!readingLeftOut(f) && allowedSince(f) === at));
     /** Why nothing may leave now; null when it may. Unhooked here counts as Rhesa's 410, whether or not Rhesa heard it. */
     const stays = () => (unhookedHere(input) ? 'gone' : holds() ? null : 'off');
     const send = async (body) => {
-      // Right before each thing leaves: an unhook, an off, a folder left out or a fresh signing typed meanwhile wins.
+      // Right before each thing leaves: an unhook, an off, a folder left out typed meanwhile wins.
       const before = stays();
       if (before) return before;
       try {
-        // Words leave only once Rhesa says, with no words sent, that it reads this session now: unhooked there, or
-        // hooked up again after a gap, it answers 410 and nothing of the session goes (a Codex review).
-        if (typeof body.text === 'string')
-          await api(
-            pin,
-            '/v1/runner/hook/reading',
-            { method: 'POST', body: JSON.stringify({ session: body.session, ready: true }) },
-            READ_WAIT_MS,
-          );
+        // Words leave only once Rhesa says again, with no words sent, that it reads this session now, from the same
+        // moment: turned off there (or off and on again) meanwhile, nothing of what was read goes.
+        if (typeof body.text === 'string') {
+          const again = await ask();
+          if (again !== said) return again === 'closed' ? 'closed' : again === 'failed' ? 'failed' : 'gone';
+        }
         const after = stays();
         if (after) return after;
+        // With the since Rhesa gave: taken only while it is still the switch's own (review M1).
         await api(
           pin,
           '/v1/runner/hook/reading',
-          { method: 'POST', body: JSON.stringify(body) },
+          { method: 'POST', body: JSON.stringify({ ...body, since: said }) },
           READ_WAIT_MS,
         );
         return 'taken';
       } catch (err) {
-        // 404: Rhesa takes no reading from this Mac (an hour), and its place moves to the end: what was written while
-        // nothing read it never leaves once something does. 400 or 422: it won't take this send as it is (or its
-        // model can't use it), so the turn is passed over rather than sent forever. 410: Rhesa doesn't read this session
-        // now (unhooked), so its place moves to the end, as when reading is off. Anything else (409, 429, 5xx, no
-        // answer): two minutes, same place.
+        // 404: Rhesa takes no reading (an hour), and its place moves to the end: what was written while nothing read it
+        // never leaves once something does. 400 or 422: it won't take this send as it is (or its model can't use it), so
+        // the turn is passed over rather than sent forever. 410: Rhesa doesn't read this session now (off, unhooked), so
+        // its place moves to the end. Anything else (409, 429, 5xx, no answer): two minutes, same place.
         if (unhookedHere(input)) return 'gone';
         const code = err?.status;
         return code === 404

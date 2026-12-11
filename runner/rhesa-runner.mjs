@@ -422,31 +422,10 @@ export function restartRefusal(r, a, pin, { now, mine, seen, repos }) {
 }
 
 /** Which kinds of thing a passkey signs here. Each says what it is in the challenge, so one never passes as another. */
-/**
- * The version of reading's own words: what `reading on` prints here (READING_SAYS) and what Rhesa's page shows beside
- * Sign. Raise it with any change to either. It is in what Touch ID signs: the ask names it (`words`) and is signed under
- * that version's own domain, so a signature counts for the words that were on the screen and for no others. A helper's
- * name or task leaves only under it. An on signed before it (the plain "reading-on" domain) goes on for reading, what is
- * typed and the agent's own words, and for no helper's name or task: which words were beside it can't be told.
- */
-export const READING_WORDS = 4;
-/** Each version this copy knows, and the domain its ask is signed under. */
-export const READING_DOMAINS = new Map([[4, 'reading-on-4']]);
 // 'allow': Allow once on a permission prompt from Rhesa (R-221, session-hook.mjs allowRefusal).
 // 'face-id-off': the person's Face ID or Touch ID turning Face ID off for this computer's work (Face ID optional).
-const DOMAINS = [
-  'job',
-  'note',
-  'signing-off',
-  'stop',
-  'restart',
-  'reading-on',
-  'allow',
-  'face-id-off',
-  ...READING_DOMAINS.values(),
-];
-/** The domain a reading-on ask is signed under: its words' own; the plain one when it names none; null when unknown here. */
-const readingDomain = (o) => (o?.words === undefined ? 'reading-on' : (READING_DOMAINS.get(o.words) ?? null));
+// Reading has none: it is a switch on each session in Rhesa (the founder, 11 Dec 2026), never signed here.
+const DOMAINS = ['job', 'note', 'signing-off', 'stop', 'restart', 'allow', 'face-id-off'];
 /** The WebAuthn challenge for a job or a note: SHA-256 of "merle-<domain>", a zero byte, then its exact bytes. */
 export const challengeOf = (domain, bytes) => sha256(`merle-${domain}\0${bytes}`).toString('base64url');
 /**
@@ -484,31 +463,15 @@ export function signedBy(domain, bytes, a, pin) {
 }
 
 /**
- * A change this Mac makes only with the pinned passkey (`kind`: "signing-off" or "reading-on"): it asks Rhesa, the person
+ * A change this Mac makes only with the pinned passkey (`kind`: "signing-off"): it asks Rhesa, the person
  * who paired it signs exactly that ask with Touch ID on Rhesa's page, and this Mac checks the signature itself
  * (signedBy, with the ask's own domain, so one kind never passes for another) and takes its nonce once. `ask` calls
  * Rhesa with this Mac's token. Returns the ask's bytes and the assertion, or null.
  */
-export async function passkeySays(
-  pin,
-  kind,
-  ask,
-  nonces,
-  say = console.log,
-  exit = process.exit,
-  /** The ask the on it is signed again over was kept under: it stays the one reading is on under. */
-  over = null,
-) {
+export async function passkeySays(pin, kind, ask, nonces, say = console.log, exit = process.exit) {
   let made;
   try {
-    // With the version of the words this Mac just printed, so the ask names no newer ones.
-    made = await ask('/v1/runner/hook/signing-off', {
-      method: 'POST',
-      body: JSON.stringify({
-        kind,
-        ...(kind === 'reading-on' ? { words: READING_WORDS, ...(over ? { over } : {}) } : {}),
-      }),
-    });
+    made = await ask('/v1/runner/hook/signing-off', { method: 'POST', body: JSON.stringify({ kind }) });
   } catch (err) {
     say(typeof err?.shown === 'string' ? err.shown : NO_ANSWER);
     return null;
@@ -530,13 +493,7 @@ export async function passkeySays(
     await drop();
     return null;
   }
-  // The very words just printed here, or nothing is signed for them.
-  if (kind === 'reading-on' && (o.words !== READING_WORDS || (o.over ?? null) !== over)) {
-    say('Rhesa’s ask names other words than these, so nothing was signed. Try again in a few minutes.');
-    await drop();
-    return null;
-  }
-  const domain = kind === 'reading-on' ? readingDomain(o) : kind;
+  const domain = kind;
   stopped = false;
   const stop = () => {
     stopped = true;
@@ -586,16 +543,6 @@ export async function passkeySays(
 }
 const NO_ANSWER = `Rhesa didn’t answer. Try again when ${HERE} is online.`;
 const RAN_OUT = 'Nobody signed it in 10 minutes. Run this again.';
-/** A refusal from Rhesa in words for the terminal: its own line where it has one that says something. */
-const refusedAs = (status, error) => {
-  const own = typeof error === 'string' ? printable(error).slice(0, 200) : '';
-  if (status === 404)
-    return 'That ask is gone: it ran out, or another terminal on this Mac asked after it. Run this again.';
-  if (status === 429) return 'Asked too many times this hour. Try again later.';
-  if (status >= 500) return 'Rhesa had a problem. Try again in a few minutes.';
-  if (status === 400) return 'Rhesa doesn’t take this yet. Try again in a few minutes.';
-  return own || undefined;
-};
 /** Set once a person stopped a wait for their passkey (Ctrl-C and the like): nothing turns on after it. */
 let stopped = false;
 
@@ -906,14 +853,16 @@ export const signingRequired = () => {
   return k?.requireSigned === true || k?.requireFaceId === true || (!!k && !takesJobs(k));
 };
 
-// --- Session reading (docs/sessions.md, Session reading): off unless the person who paired this Mac turned it on here.
-/** This Mac's reading setting: the signed ask that turned it on, and the folders left out. */
+// --- Session reading (docs/sessions.md, Session reading): a switch on each session in Rhesa (the founder, 11 Dec 2026:
+// "simpler model please"), off until the person who paired this machine turns it on there. Rhesa says, with no words
+// sent, whether it reads a session now and since when (reading-hook `ready`); only what was written since then leaves.
+// Here, the person at the machine can still stop it all (`reading off`) or leave a folder out (`--except`): only less.
+/** This machine's own stop and the folders left out: `off`, since when it was lifted (`onAt`), and `except`. */
 export const READING = join(HOME, 'reading.json');
 /** What each session last sent, and from where in its record: `reading/<session id>.json` and `.last`. */
 export const READ_DIR = join(HOME, 'reading');
 export const READING_LOG =
   process.env.RHESA_READING_LOG ?? process.env.MERLE_READING_LOG ?? join(dirname(LOG), 'reading.jsonl');
-const readingNonces = nonceStore(join(HOME, 'reading-nonces.json'));
 const readingFile = () => {
   try {
     const v = JSON.parse(readFileSync(READING, 'utf8'));
@@ -923,97 +872,56 @@ const readingFile = () => {
   }
 };
 /**
- * Whether this Mac reads its sessions: only while its setting holds an ask the pinned passkey signed as "reading-on" for
- * this runner. Anything else (no file, one that won't parse, a signature that doesn't check) is off: the safe way.
+ * Since when this machine lets its sessions be read, by its own stop: 0 when it was never stopped, when the stop was last
+ * lifted (`reading on`), or null while it is stopped. A file that is there but won't parse counts as stopped: the safe way.
+ * What Rhesa says of each session (its switch) comes on top: the later of the two is when reading starts.
  */
-export function readingOn(pin = kept()) {
-  return readingSince(pin) !== null;
-}
-/**
- * Since when this Mac reads its sessions: when it turned reading on, once the signed ask came back with its Touch ID
- * (`at`, never the ask's own earlier time, so nothing typed while the ask waited leaves), or null when it doesn't. Only
- * entries written since then are read. An ask made before the last `reading off` here counts as none, so an old signed
- * ask put back can't turn it on again.
- */
-export function readingSince(pin = kept()) {
-  return sinceOf(readingFile(), pin);
-}
-function sinceOf(r, pin, kept_ = r.on) {
-  const o = askIn(kept_);
-  if (!pin || !o) return null;
-  const domain = readingDomain(o);
-  const ok =
-    o.type === 'reading-on' &&
-    o.runner === pin.runner &&
-    Number.isSafeInteger(o.created) &&
-    Number.isSafeInteger(kept_.at) &&
-    !(typeof r.offAt === 'number' && o.created <= r.offAt) &&
-    domain !== null &&
-    signedBy(domain, kept_.canonical, kept_.assertion, pin) === null;
-  return ok ? Math.max(o.created, kept_.at) : null;
-}
-/** The ask an on was signed under, from its signed bytes; null for anything else. */
-function askIn(on) {
-  try {
-    const o = JSON.parse(on?.canonical ?? 'null');
-    return o && typeof o === 'object' && !Array.isArray(o) ? o : null;
-  } catch {
-    return null;
-  }
-}
-/**
- * Whether this Mac plainly isn't reading, for telling Rhesa off on its own: 'off' only with no on on file, or one that is
- * surely none (another runner's, from before the last off, or a signature that doesn't check under a domain known here).
- * 'unknown' for what this copy can't judge, so it never turns off what another copy or a person turned on: a file or a
- * Keychain it can't read, or an ask that names words it doesn't know.
- */
-export function readingState(pin = kept()) {
+export function readingLocal() {
   let r;
   try {
     r = JSON.parse(readFileSync(READING, 'utf8'));
   } catch (err) {
-    return err?.code === 'ENOENT' ? 'off' : 'unknown';
+    return err?.code === 'ENOENT' ? 0 : null;
   }
-  return !r || typeof r !== 'object' || Array.isArray(r) ? 'unknown' : stateOf(r, pin);
+  if (!r || typeof r !== 'object' || Array.isArray(r) || stopIn(r)) return null;
+  return Number.isSafeInteger(r.onAt) && r.onAt > 0 ? r.onAt : 0;
 }
-function stateOf(r, pin) {
-  if (r.on === null || r.on === undefined) return 'off';
-  const o = askIn(r.on);
-  if (!pin || !o) return 'unknown';
-  if (sinceOf(r, pin) !== null) return 'on';
-  if (o.type !== 'reading-on' || o.runner !== pin.runner) return 'off';
-  if (typeof r.offAt === 'number' && o.created <= r.offAt) return 'off';
-  return readingDomain(o) === null ? 'unknown' : 'off';
-}
-/** What `reading on` prints before the person types on. Version 4's words (READING_WORDS): they change with a new version. */
-export const READING_SAYS =
-  'With reading on, at the end of each turn of a Claude Code session in an allowed folder, this Mac sends Rhesa what you typed (long pastes and anything holding code as their length) and the agent’s own words, questions, plans and to-dos (the code they quote left out), and each tool’s name, scrubbed here and again in Rhesa and summed up there. As each helper starts, it also sends that helper’s name and the one-line task its Agent call gave it (never that call’s prompt) with the session’s events, and a teammate’s name again when it goes idle. Never any other tool’s input or output, a file’s contents, or the agent’s thinking. Rhesa keeps the summary and the helpers’ names and tasks, shown to you alone, and they go when reading goes off.';
-/** How long Rhesa may read this Mac before a look that finds it off here tells Rhesa off: past any `reading on` write. */
-const READ_ON_GRACE_MS = 120_000;
+/** A stop written in reading.json: today's `off: true`, or one from before 11 Dec 2026 (`on: null` beside its time, no `off`). */
+const stopIn = (r) => r.off === true || (!('off' in r) && r.on === null && typeof r.offAt === 'number');
+const SEEN_ID = /^[A-Za-z0-9-]{8,64}$/;
+const seenFile = (session) => join(READ_DIR, `${session}.seen.json`);
 /**
- * Since when helpers' names and tasks may leave: while reading is on, from the ask signed beside words that name them
- * (READING_WORDS), or null. That ask is the on itself, or the one signed again over an on from before (`helpers`): the
- * plain on stays as it was, so a copy of the runner or the plugin that doesn't know these words goes on reading. Both are
- * judged from one reading of the file, so an off or an on between two reads never mixes them. The second counts only where
- * it says it was signed over that very on (`over`): one left beside another says nothing.
+ * When this machine first heard, by its own clock, that Rhesa reads a session since `since` (review L2, clock skew): a
+ * machine whose clock runs ahead never sends what it wrote before then, whatever Rhesa's `since` says. Kept per session
+ * as `{since, at}`; a new `since` (off and on again) starts it anew. It can only send less.
  */
-export function helpersSince(pin = kept()) {
-  return helpersOf(readingFile(), pin);
+export function seenSince(session, since, now = Date.now()) {
+  if (!SEEN_ID.test(String(session)) || !Number.isSafeInteger(since)) return Number.POSITIVE_INFINITY;
+  try {
+    const v = JSON.parse(readFileSync(seenFile(session), 'utf8'));
+    if (v?.since === since && Number.isSafeInteger(v.at)) return v.at;
+  } catch {}
+  mkdirSync(READ_DIR, { recursive: true });
+  const tmp = `${seenFile(session)}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify({ since, at: now }), { mode: 0o600 });
+  renameSync(tmp, seenFile(session));
+  return now;
 }
-function helpersOf(r, pin) {
-  const on = sinceOf(r, pin);
-  if (on === null) return null;
-  for (const k of [r.on, r.helpers]) {
-    if (k === r.helpers && askIn(k)?.over !== askOf(r.on)) continue;
-    const since = askIn(k)?.words === READING_WORDS ? sinceOf(r, pin, k) : null;
-    if (since !== null) return Math.max(on, since);
+/** Whether Rhesa last said it reads this session (a `seenSince` on file): only then are its helpers' names held. */
+export function readingSeen(session) {
+  try {
+    const v = JSON.parse(readFileSync(seenFile(session), 'utf8'));
+    return SEEN_ID.test(String(session)) && Number.isSafeInteger(v?.since) && Number.isSafeInteger(v?.at);
+  } catch {
+    return false;
   }
-  return null;
 }
-/** Whether helpers' names and tasks may leave this Mac. */
-export function readingHelpers(pin = kept()) {
-  return helpersSince(pin) !== null;
+/** Rhesa doesn't read this session now: forgotten, so nothing of it is held and a later on starts its clock anew. */
+export function forgetSeen(session) {
+  if (SEEN_ID.test(String(session))) rmSync(seenFile(session), { force: true });
 }
+/** Whether reading is stopped at this machine (`reading off`), whatever Rhesa says. */
+export const readingStopped = () => readingLocal() === null;
 /** Whether a folder is left out of reading (`reading on --except <folder>`): it, or anything under it. */
 export function readingLeftOut(cwd) {
   // A Mac's disk ignores case by default: so does this, so ~/SRC/secret leaves out ~/src/secret.
@@ -1069,32 +977,27 @@ export function readingLog(entry) {
 }
 
 /**
- * `reading on|off|show`. On needs a person at this Mac (a terminal, the word typed) and the pinned passkey's Touch ID on
- * Rhesa's page (passkeySays, "reading-on"). Off and leaving a folder out need neither: they only send less.
+ * `reading on|off|show`. Reading itself is turned on per session in Rhesa, by the person who paired this machine, with
+ * no terminal step (the founder, 11 Dec 2026). Here: `off` stops it all at this machine and tells Rhesa, which turns each
+ * of its sessions off; `on` only lifts that stop, and `on --except <folder>` leaves a folder out. None of them turns a
+ * session on.
  */
-async function reading(what, arg, flags, answer = ask) {
-  const r = readingFile();
+async function reading(what, arg, flags) {
+  // What the passkey-signed reading-on kept here, no longer read by anything (review L6).
+  rmSync(join(HOME, 'reading-nonces.json'), { force: true });
   if (what === 'off') {
     try {
       readingLog({ event: 'off' });
     } catch {}
     // Off here at once, whatever Rhesa says; Rhesa is told now, and again with each turn until it hears (tellOff).
-    // Which on this turns off (the ask it was signed under), so a late off from another hook can't turn a newer on off.
-    updateReading((now) => ({
-      ...now,
-      on: null,
-      helpers: null,
-      offAt: Date.now(),
-      offTold: false,
-      offFrom: askOf(now.on),
-    }));
+    updateReading(({ offTold: _t, ...now }) => ({ ...now, off: true, offAt: Date.now(), stopTold: false }));
     // The Agent calls held for helpers' tasks go too (hooks/event.mjs holdCall).
     rmSync(join(HOME, 'pending'), { recursive: true, force: true });
     const told = await tellOff();
     console.log(
       told
-        ? 'Reading is off. Nothing from your sessions leaves this Mac for Rhesa.'
-        : 'Reading is off on this Mac: nothing leaves it. Rhesa didn’t answer, so it hears with your sessions’ next turn.',
+        ? `Reading is off on ${HERE}, and every one of its sessions is off in Rhesa. Nothing from them leaves ${HERE}.`
+        : `Reading is off on ${HERE}: nothing leaves it. Rhesa didn’t answer, so it hears with your sessions’ next turn.`,
     );
     return 0;
   }
@@ -1111,7 +1014,7 @@ async function reading(what, arg, flags, answer = ask) {
       );
     } catch {}
     if (!names.length) {
-      console.log(`Nothing from session ${short} has left this Mac.`);
+      console.log(`Nothing from session ${short} has left ${HERE}.`);
       return 0;
     }
     process.stdout.write(printableLines(readFileSync(join(READ_DIR, names[0]), 'utf8')));
@@ -1122,7 +1025,7 @@ async function reading(what, arg, flags, answer = ask) {
     return 1;
   }
   if (flags.except) {
-    // Leaving a folder out only sends less: no Touch ID, and it turns nothing on.
+    // Leaving a folder out only sends less, and turns nothing on.
     const left = realOf(flags.except);
     updateReading((now) => ({
       ...now,
@@ -1134,199 +1037,58 @@ async function reading(what, arg, flags, answer = ask) {
     console.log(`Sessions in ${left} aren’t read.`);
     return 0;
   }
-  // The copy the LaunchAgent runs is another one: it would judge this on by its own words, and an old one reads a first on
-  // as off and tells Rhesa so. Nothing is asked until they're the same file; which is newer, this can't tell.
-  const here = fileURLToPath(import.meta.url);
-  if (existsSync(RUNNER_SCRIPT) && !sameFile(here, RUNNER_SCRIPT)) {
-    console.log(
-      `The runner installed on this Mac is another copy than this one. If this one is newer, install it, then run this again: node ${shellWord(here)} install\nIf the installed one is newer, run that one: ${me()} reading on`,
-    );
-    return 1;
+  // Lifting this machine's own stop: from now on, a session whose switch is on in Rhesa is read, from the later of now
+  // and when its switch went on. Nothing written while stopped leaves.
+  if (readingStopped()) {
+    // The old off's fields go with it, and Rhesa is told the stop is lifted (now, or with the next turn or look).
+    updateReading(({ on: _on, offAt: _a, offTold: _t, stopTold: _s, ...now }) => ({
+      ...now,
+      off: false,
+      onAt: Date.now(),
+      liftTold: false,
+    }));
+    try {
+      readingLog({ event: 'on' });
+    } catch {}
+    await tellOff();
   }
-  const pin = kept();
-  if (!pin?.token) {
-    console.log(`${Here} isn’t paired. Pair it first: ${me()} pair`);
-    return 1;
-  }
-  if (!process.stdin.isTTY) {
-    console.log('Turning reading on needs you at the Mac: run it in a terminal yourself.');
-    return 1;
-  }
-  const on = readingOn(pin);
-  // On from before its words were in what's signed: asked again, so the person signs beside the ones that name helpers.
-  const again = on && !readingHelpers(pin);
-  // Whether Rhesa reads this Mac now, and under which ask: if it doesn't (turned off there, or a rollback), nothing was read
-  // meanwhile, so what is signed now starts afresh, as a first on does. An on kept beside it would keep its old start, and
-  // what was typed while nothing read it would leave. So does one signed over an on that Rhesa doesn't read it under.
-  const was = readingFile().on;
-  const reads = on ? await merleReads() : null;
-  // Rhesa takes no reading now (not open, not on the plan), or doesn't know this Mac: said, and nothing is asked or changed.
-  if (reads?.said) {
-    console.log(reads.said);
-    return 1;
-  }
-  const other = again && typeof reads === 'string' && reads !== askOf(was);
-  const lost = on && (reads === false || other);
-  if (on && !again && !lost) {
-    console.log('Reading is on already.');
-    return 0;
-  }
-  if (again && reads === null) {
-    console.log(NO_ANSWER);
-    return 1;
-  }
-  if (other)
-    console.log(
-      'Rhesa reads this Mac under another signature than the one here. If you go on, Rhesa is told reading is off first, and deletes what it kept of it. Then sign again, and it reads from then on.',
-    );
-  else if (lost)
-    console.log(
-      'Reading is on here, but Rhesa isn’t reading this Mac, so nothing is read. Sign again and it is, from then on. What Rhesa had summed up before it stopped isn’t brought back.',
-    );
-  else if (again)
-    console.log('Sign again on this Mac for your helpers’ names and tasks. Reading itself stays on.');
-  console.log(READING_SAYS);
-  // How reading is when it's said, from the file: an off from another terminal may have landed since.
-  const left = () => {
-    if (on && !readingOn(pin))
-      return 'Reading is off on this Mac: nothing is read. Run this again to turn it on.';
-    return again && !lost && !readingHelpers(pin)
-      ? 'Reading stays on as before, without your helpers’ names and tasks.'
-      : 'Left as it was.';
-  };
-  const said = await answer('Type on to turn reading on: ');
-  // An off from another terminal from here on always wins: nothing is asked or written over it.
-  const offBefore = readingFile().offAt;
-  const unchanged = (now) => now.offAt === offBefore && now.on?.canonical === was?.canonical;
-  if (said !== 'on') {
-    console.log(left());
-    return 1;
-  }
-  // An off Rhesa hasn't heard yet goes first: told after this on, it would turn Rhesa off again.
-  if (!(await tellOff())) {
-    console.log('Rhesa didn’t answer. Try again when this Mac is online.');
-    return 1;
-  }
-  // And any ask this Mac left unsigned (one it lost track of, killed while it waited) is dropped before a new one: only
-  // now, at the Mac and on their word, so a second terminal opened by mistake never takes the first one's ask away.
-  await api('/v1/runner/hook/signing-off/drop-unsigned', { method: 'POST', body: '{}' }).catch(() => {});
-  // Rhesa's answer as JSON, or a throw for anything but a 2xx: passkeySays reads a throw as "didn't answer".
-  const call = async (path, init = {}, ms = 10_000) => {
-    const res = await api(path, { ...init, signal: AbortSignal.timeout(ms) });
-    if (!res.ok) {
-      const said = await res.json().catch(() => ({}));
-      throw Object.assign(Error(`merle ${res.status}`), { shown: refusedAs(res.status, said?.error) });
-    }
-    return res.json();
-  };
-  // Asked again, as Rhesa may have stopped or started reading while the words waited for an answer: what would be signed
-  // over, or afresh, is no longer so.
-  let same = !on || (await merleReads()) === reads;
-  // Rhesa reads it under another ask: told off first, while the on here still holds, so the runner's next look never finds
-  // Rhesa reading and this Mac off and drops the ask that waits. That very ask, so a newer on is never turned off.
-  if (same && other && !(await postOff(reads || null))) {
-    console.log(NO_ANSWER);
-    return 1;
-  }
-  // Afresh: the old on goes first, under the lock, so however this ends (refused, run out, killed, the file not written)
-  // Rhesa's new start never stands beside the old one's. The file must be as it was when the word was typed, either way.
-  if (same)
-    updateReading((now) => {
-      same = unchanged(now);
-      return same && lost ? { ...now, on: null, helpers: null } : now;
-    });
-  if (!same) {
-    console.log(
-      'Reading on this Mac, or whether Rhesa reads it, changed while you were here, so nothing was asked. Run this again.',
-    );
-    return 1;
-  }
-  // The Agent calls held for helpers' tasks go too, as with an off.
-  if (lost) rmSync(join(HOME, 'pending'), { recursive: true, force: true });
-  const signed = await passkeySays(
-    pin,
-    'reading-on',
-    call,
-    readingNonces,
-    console.log,
-    process.exit,
-    on && !lost ? askOf(was) : null,
-  );
-  if (!signed) {
-    console.log(left());
-    return 1;
-  }
-  try {
-    readingLog({ event: again && !lost ? 'helpers' : 'on' });
-  } catch {
-    console.log(`This Mac can’t write its reading log. ${left()}`);
-    return 1;
-  }
-  let wrote = false;
-  let offSince = false;
-  updateReading((now) => {
-    offSince = now.offAt !== offBefore;
-    wrote = !offSince && now.on?.canonical === (lost ? undefined : was?.canonical);
-    if (!wrote) return now;
-    const k = { ...signed, at: Date.now() };
-    // Over an on that holds, the new ask is kept beside it: what reads under it (an older copy too) is never disturbed.
-    // Not where Rhesa wasn't reading: the new signature is the on, and its own start.
-    return !lost && sinceOf(now, pin) !== null ? { ...now, helpers: k } : { ...now, on: k, helpers: null };
-  });
-  if (!wrote) {
-    console.log(
-      offSince
-        ? 'Reading was turned off on this Mac while you signed, so it stays off.'
-        : 'Reading was turned on from another terminal while you signed, so that one stands.',
-    );
-    return 1;
-  }
-  const update =
-    'Update the plugin (claude plugin update rhesa@rhesa), then start a new session: one already open keeps the copy it has.';
-  console.log(
-    again && !lost
-      ? `Signed. Reading goes on as it was. Helpers’ names and tasks go from sessions on an up-to-date plugin. ${update}`
-      : `Reading is on. ${me()} reading show <session id> prints exactly what was last sent. A session on an older plugin isn’t read. ${update}`,
-  );
+  console.log(READING_HOW);
   return 0;
 }
-/** The id of the ask an on was signed under; null for anything else. */
-const askOf = (on) => {
-  const id = askIn(on)?.id;
-  return typeof id === 'string' && /^so-[a-z]{8}$/.test(id) ? id : null;
-};
+/** Where reading is turned on, said by `reading on`: in Rhesa, per session, never here. */
+export const READING_HOW =
+  'Reading is turned on for each session in Rhesa: Agents, then the session, then Rhesa reads this session. Only the person who paired this machine can turn it on there.';
 /**
- * Whether Rhesa reads this Mac now: the ask it reads it under, or false; Rhesa's own line (`said`) where it takes no reading
- * or doesn't know this Mac; null when it can't say (down, or one that doesn't know the question). Its own question,
- * never a look for jobs: a look hands out a signed stop once, and one asked here would be lost.
+ * Tells Rhesa this machine's stop, or that it was lifted, if it hasn't heard yet: true once it has (or nothing waits).
+ * Rhesa keeps the stop on the machine's row, so no session of it is turned on there meanwhile (review M3). A stop is
+ * told until `stopTold`: one from before Rhesa kept stops (only `offTold`, or the old form) is told once more, and then
+ * written in today's form (second pass 4 and 5). A file that won't read is a stop here and tells nothing.
  */
-async function merleReads() {
-  try {
-    const res = await api('/v1/runner/hook/reading-state', { signal: AbortSignal.timeout(10_000) });
-    const got = await res.json();
-    if (res.status === 409) return { said: refusedAs(res.status, got?.error) ?? NO_ANSWER };
-    if (!res.ok || !got || typeof got !== 'object') return null;
-    return Number.isSafeInteger(got.readingFor) ? String(got.readingAsk ?? '') : false;
-  } catch (err) {
-    return typeof err?.shown === 'string' ? { said: err.shown } : null;
-  }
-}
-/** Tells Rhesa reading is off, if it hasn't heard yet: true once it has. */
 export async function tellOff() {
   const r = readingFile();
-  if (r.offTold !== false) return true;
-  if (!(await postOff(r.offFrom))) return false;
-  updateReading((now) => ({ ...now, offTold: true }));
-  return true;
-}
-/** Says off to Rhesa, for the on signed under this ask (none: whatever is on): true once it heard. */
-async function postOff(ask) {
-  const res = await api('/v1/runner/hook/reading-off', {
+  const stopped = readingStopped();
+  const path =
+    stopped && stopIn(r) && r.stopTold !== true
+      ? 'reading-off'
+      : !stopped && r.liftTold === false
+        ? 'reading-on'
+        : null;
+  if (!path) return true;
+  const res = await api(`/v1/runner/hook/${path}`, {
     method: 'POST',
-    body: JSON.stringify(typeof ask === 'string' ? { ask } : {}),
+    body: '{}',
     signal: AbortSignal.timeout(5_000),
   }).catch(() => null);
-  return !!res?.ok;
+  if (!res?.ok) return false;
+  // Only if it is still what was told: a stop or a lift typed meanwhile is told next time.
+  updateReading(({ ...now }) => {
+    if (path === 'reading-off' && stopIn(now)) {
+      const { on: _on, offTold: _t, ...rest } = now;
+      return { ...rest, off: true, stopTold: true };
+    }
+    return path === 'reading-on' && !stopIn(now) ? { ...now, liftTold: true } : now;
+  });
+  return true;
 }
 /** What Rhesa or a file holds, fit for a terminal: lines kept, no other control characters. */
 const printableLines = (x) => {
@@ -1652,12 +1414,13 @@ const readHooked = (session) => {
   }
 };
 /**
- * Whether an agent's name on this line may leave now: reading on since before it was written, and both the folder its
- * hook ran in (`here`, kept on this Mac only) and its session's (its record here) ones reading still reads: allowed
- * since before it, and not left out. Anything unknown: no.
+ * Whether an agent's name on this line may leave now: its session read since before it was written (its switch in Rhesa
+ * and this machine's own stop, the later of the two), and both the folder its hook ran in (`here`, kept on this machine
+ * only) and its session's (its record here) ones reading still reads: allowed since before it, and not left out.
+ * Anything unknown: no.
  */
 const nameMayLeave = (v, here, rec, since) => {
-  if (since === null || !(v.at >= since)) return false;
+  if (since === null || since === undefined || !(v.at >= since)) return false;
   for (const cwd of [here, rec?.cwd]) {
     if (typeof cwd !== 'string' || !isAbsolute(cwd)) return false;
     const repo = repoFor(cwd);
@@ -1665,6 +1428,52 @@ const nameMayLeave = (v, here, rec, since) => {
   }
   return true;
 };
+/**
+ * Which of these sessions Rhesa reads now, and since when (its switch, the founder, 11 Dec 2026), asked with no words
+ * sent: an object of session id to time. Anything but a clear answer is none, so nothing named leaves.
+ */
+async function sessionsRead(sessions) {
+  if (!sessions.length) return {};
+  // null: no clean answer (an error, a 5xx, a 429), so nothing named leaves and nothing here is forgotten.
+  try {
+    const res = await api('/v1/runner/hook/reading', {
+      method: 'POST',
+      body: JSON.stringify({ since: sessions.slice(0, 50) }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    const got = res.ok ? await res.json() : null;
+    const since = got?.since;
+    if (!since || typeof since !== 'object' || Array.isArray(since)) return null;
+    return Object.fromEntries(
+      Object.entries(since).filter(([k, at]) => sessions.includes(k) && Number.isSafeInteger(at) && at > 0),
+    );
+  } catch {
+    return null;
+  }
+}
+/**
+ * What reading.jsonl keeps of a helper's name or task that leaves now (review M4: only what leaves is logged): that one
+ * did, its session's short id, its hash and its length, never the words. False when the log can't be written: then
+ * neither leaves.
+ */
+function namesLogged(v) {
+  try {
+    for (const [event, words] of [
+      ['agent_name', v.agent?.name],
+      ['agent_task', v.agent?.task],
+    ])
+      if (typeof words === 'string' && words)
+        readingLog({
+          event,
+          session: String(v.session).replaceAll('-', '').slice(0, 8).toLowerCase(),
+          sha256: createHash('sha256').update(words).digest('hex'),
+          chars: words.length,
+        });
+    return true;
+  } catch {
+    return false;
+  }
+}
 /** Sessions a batch may name at most, as Rhesa takes them: a backlog of more goes in more batches (Codex). */
 const SESSIONS_A_BATCH = 50;
 /** Batches waiting to go: past this many, the oldest goes unsent, so a Mac that can't reach Rhesa never fills up. */
@@ -1680,7 +1489,7 @@ let flushing = null;
  * send left, in batches of 200 lines. A line that isn't JSON is left out; Rhesa checks every line again. What Rhesa
  * took is deleted; what it didn't, or couldn't, waits for the next time.
  */
-export function flushEvents(now = Date.now(), force = false) {
+export function flushEvents(now = Date.now(), force = false, clock = () => Date.now()) {
   // A refusal as a failed flush, never a throw out of a watcher's callback.
   const why = homeRefusal();
   if (why) return Promise.reject(Error(`Rhesa's runner won't run here: ${why}.`));
@@ -1759,21 +1568,40 @@ export function flushEvents(now = Date.now(), force = false) {
           }
         }
         for (const b of batches) {
-          // An agent's name (and a helper's task) leaves only while reading is still on as this batch goes, only one written
-          // since it went on, and only for folders it still reads: an off or a folder left out typed meanwhile wins. And only
-          // under a reading-on signed beside the words that name both (READING_WORDS), and only while Rhesa reads this Mac,
-          // asked with none of them sent, as before reading's own words (reading-hook `ready`).
+          // An agent's name (and a helper's task) leaves only while its session is read as this batch goes (its switch in
+          // Rhesa, asked with none of them sent, and this machine not stopped), only one written since then, and only for
+          // folders it still reads: an off or a folder left out typed meanwhile wins.
           const named = b.lines.filter(
             (v) => v.agent && (v.agent.name !== undefined || v.agent.task !== undefined),
           );
-          const reads = named.length > 0 && typeof (await merleReads()) === 'string';
-          const since = reads ? helpersSince() : null;
+          const local = named.length > 0 ? readingLocal() : null;
+          const asked = [...new Set(named.map((v) => v.session))];
+          const answer = local !== null ? await sessionsRead(asked) : null;
+          const read = answer ?? {};
+          // The first-heard clock starts when the answer lands, read after it did (second pass 2; 1025-1).
+          const heardAt = clock();
+          // A stop here, or a stop lifted, typed while Rhesa was asked: as it is now, nothing named leaves.
+          const same = local !== null && readingLocal() === local;
+          // From when this machine first heard each one is read, by its own clock (review L2); one not read is forgotten.
+          const firstSeen = new Map();
+          for (const session of asked)
+            if (Number.isSafeInteger(read[session]))
+              firstSeen.set(session, seenSince(session, read[session], heardAt));
+            // Forgotten only on a clean answer that leaves it out (second pass 3).
+            else if (answer) forgetSeen(session);
+          const sinceOf = (session) =>
+            same && Number.isSafeInteger(read[session])
+              ? Math.max(read[session], local, firstSeen.get(session) ?? Number.POSITIVE_INFINITY)
+              : null;
           // Each session's record read again, as Rhesa was asked since: one unhooked meanwhile sends nothing more.
           const hookedNow = new Map();
           const events = b.lines.filter((v) => hookedHere(v.session, hookedNow));
           if (!events.length) continue;
           for (const v of named)
-            if (!nameMayLeave(v, wheres.get(v), hookedNow.get(v.session), since)) {
+            if (
+              !nameMayLeave(v, wheres.get(v), hookedNow.get(v.session), sinceOf(v.session)) ||
+              !namesLogged(v)
+            ) {
               delete v.agent.name;
               delete v.agent.task;
             }
@@ -2360,6 +2188,12 @@ async function waitPaired(start, answer, say, want, browse, loop) {
       ? `\nTo pair ${HERE}, press Pair on the Rhesa page that just opened (this waits 15 minutes): ${link}\n`
       : `\nTo pair ${HERE}, open this and press Pair (this waits 15 minutes): ${link}\n`,
   );
+  // The computer's check, shown here only and never in the link: a pair page that can't prove it runs on this computer
+  // (opened on another device) asks for it, so a link someone sent never pairs their computer with a press (#1030).
+  if (typeof start.check === 'string' && /^[A-HJ-NP-Z2-9]{6}$/.test(start.check))
+    say(
+      `If the Rhesa page asks for this computer's check, it is ${start.check}. Type it only into a page you opened yourself: Rhesa never sends it to you.\n`,
+    );
   for (let t = Date.now(); Date.now() - t < 15 * 60_000; await sleep(2000)) {
     // A slow answer is asked again with the next poll, never the end of the wait.
     const r = await fetch(`${MERLE}/v1/runner/pair/${start.id}`, {
@@ -2408,7 +2242,11 @@ async function waitPaired(start, answer, say, want, browse, loop) {
           'Rhesa didn’t say which workspace, or who entered the code. Not paired. Nothing was kept.',
         );
       say(`\nWorkspace: ${new URL(`/w/${slug}`, site).href}\nPaired by: ${printable(by).slice(0, 120)}\n`);
-      if ((await answer('Is that your workspace, and did you press Pair? Type y to pair: ')) !== 'y') {
+      // Confirmed from a browser on this computer (the loopback proof), as with a passkey: said, and no y (the founder,
+      // 11 Dec 2026: a link and Approve). Otherwise the person reads both lines and types y.
+      const here = localPaired(r, loop);
+      if (here) say(`Paired from a browser on ${HERE}: nothing to type.`);
+      else if ((await answer('Is that your workspace, and did you press Pair? Type y to pair: ')) !== 'y') {
         say('Not paired. Nothing was kept.');
         return false;
       }
@@ -3893,7 +3731,7 @@ export async function once(now = Date.now(), wait = 25) {
   const products = [...new Set(c.repos.map((r) => r.product))].join(',');
   const got = await (
     await api(
-      `/v1/runner/jobs?wait=${wait}&limit=${room}&v=8&products=${encodeURIComponent(products)}&helpers=${readingOn(pin) ? (readingHelpers(pin) ? READING_WORDS : 0) : ''}${SELF ? `&runner=${SELF}` : ''}`,
+      `/v1/runner/jobs?wait=${wait}&limit=${room}&v=8&products=${encodeURIComponent(products)}${SELF ? `&runner=${SELF}` : ''}`,
       {
         // Its wait and a full minute more: Rhesa marks a stop or a job delivered before it answers, so a look given up
         // too soon could lose one. A reply lost on the way (the connection or the Worker gone) still can, as before.
@@ -3901,23 +3739,8 @@ export async function once(now = Date.now(), wait = 25) {
       },
     )
   ).json();
-  // Rhesa has read this Mac for over two minutes (by its own clock), and this Mac plainly isn't on: Rhesa hears off now,
-  // so an ask this Mac gave up on and the person signed anyway never keeps it on (the fourth and fifth reads). Never over
-  // an on it can't judge, nor over which ask Rhesa holds: both were signed by the person. The two minutes
-  // let a reading on still being written here land first.
-  if (
-    Number.isSafeInteger(got?.readingFor) &&
-    got.readingFor > READ_ON_GRACE_MS &&
-    readingState(pin) === 'off'
-  ) {
-    // Looked at again under the lock: a `reading on` that landed since is never told off.
-    let still = false;
-    updateReading((r) => {
-      still = !r.on || stateOf(r, pin) === 'off';
-      return still ? { ...r, offTold: false, offFrom: null } : r;
-    });
-    if (still) await tellOff();
-  }
+  // Stopped here and Rhesa not told yet (it was down at the time): told with each look until it hears.
+  await tellOff().catch(() => false);
   // Face ID for this computer's work, as Rhesa hands it out (Face ID optional): on at once, off only signed.
   // Read again once changed: jobs in this same answer are checked against the pin as it is now (the read's H1).
   if (got?.faceId && typeof got.faceId === 'object' && applyFaceId(got.faceId, pin, now)) pin = kept() ?? pin;
