@@ -11,7 +11,6 @@
  *   waiting    Claude Code's Notification hook on a permission prompt: tells Rhesa the session waits at the Mac, with
  *              the tool's name and nothing else. after-tool.mjs says when it moved on (`answered`).
  *   unhook <id>      /rhesa unhook: notes stop reaching this session.
- *   signing on|off   Whether this Mac takes only notes signed with the passkey it pinned.
  *
  * Every call dials out to Rhesa with the paired Mac's token from the Keychain (rhesa-runner.mjs); nothing listens. A Mac
  * that isn't paired, or a folder that `rhesa-runner allow` didn't allow, does nothing and says nothing. A note for
@@ -38,7 +37,6 @@ import {
 } from 'node:fs';
 import { hostname } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import {
   applyFaceId,
@@ -46,12 +44,8 @@ import {
   checkFolder,
   config,
   HOME,
-  HOOK_SETTINGS,
-  hookSettings,
-  keep,
   kept,
   nonceStore,
-  passkeySays,
   pausedRev,
   LOG as RUNNER_LOG,
   refreshInstalled,
@@ -144,7 +138,6 @@ const HOOKS_SHA = (() => {
     return undefined;
   }
 })();
-const SETTINGS = HOOK_SETTINGS;
 const SESSIONS = join(HOME, 'sessions');
 /** Signed notes' nonces: a store of their own, apart from the runner's jobs, each taken once under its lock. */
 export const noteNonces = nonceStore(join(HOME, 'notes-nonces.json'));
@@ -268,23 +261,12 @@ export function outputOf(client, event, words) {
   return { hookSpecificOutput: { hookEventName: event, additionalContext: words } };
 }
 
-/** This Mac's own settings, read by the runner's code: it asks for signed stops on the same setting. */
-const settings = hookSettings;
-const setSettings = (v) => {
-  mkdirSync(HOME, { recursive: true });
-  writeFileSync(SETTINGS, `${JSON.stringify({ ...settings(), ...v })}\n`, { mode: 0o600 });
-};
-/** Once Rhesa has said notes are signed, this Mac asks for it until someone on the Mac says otherwise. */
 /**
- * Whether this Mac takes only signed notes. Kept twice: in the settings file and with the pairing in the Keychain, so
- * deleting the file can't turn it off. Either one says on, it's on.
+ * Whether this Mac takes only signed notes: only while Face ID is required for its work (its pin's `requireFaceId`, set
+ * at pairing and lifted only by the pinned passkey), or with no key it could pin (the founder's model, 11 Dec 2026).
+ * There is no other setting: Rhesa's word never turns it on or off.
  */
 const required = signingRequired;
-const setRequired = (on) => {
-  setSettings({ requireSigned: on });
-  const pin = kept();
-  if (pin) keep({ ...pin, requireSigned: on });
-};
 /** This session's own record on the Mac: its full id, and whether it was unhooked here. */
 const sessionFile = (short) => join(SESSIONS, `${short}.json`);
 const local = (short) => {
@@ -305,13 +287,6 @@ const saveLocal = (short, v) => {
 };
 /** Unhooked here (/rhesa unhook): it takes nothing, whatever Rhesa says, until it's hooked up here again. */
 export const unhookedHere = (input) => local(shortOf(input.session_id)).unhooked === true;
-const ratchet = (signed) => {
-  if (signed !== true || required()) return;
-  setRequired(true);
-  try {
-    logNote({ event: 'signing', on: true, by: 'merle' });
-  } catch {}
-};
 /** Claude Code's permission modes, as a hook's input names them; and the ones in which it still asks before a tool. */
 const MODES = ['default', 'plan', 'acceptEdits', 'auto', 'dontAsk', 'bypassPermissions'];
 const ASKS = new Set(['default', 'plan', 'acceptEdits']);
@@ -623,7 +598,6 @@ async function start(input, client) {
   const pin = ready(input);
   if (!pin) return 0;
   const r = await checkin(pin, input, 'start', client);
-  ratchet(r.signed);
   // This Mac's installed runner follows this plugin's, once Rhesa says this copy is the one it published (refreshInstalled).
   let refreshed = null;
   if (client === undefined && r.published)
@@ -813,7 +787,6 @@ async function nextNote(input, client) {
   const pin = ready(input);
   if (!pin || !logWritable() || unhookedHere(input)) return 0;
   const r = await checkin(pin, input, 'stop', client);
-  ratchet(r.signed);
   if (!r.hooked) return 0;
   // Cursor sends a note as the next message from the person: never after they stopped the turn or it failed, and
   // never once it has sent as many follow-ups as it will (it would drop the note after Rhesa marked it delivered).
@@ -823,7 +796,6 @@ async function nextNote(input, client) {
   )
     return 0;
   const got = await api(pin, `/v1/runner/hook/notes?session=${input.session_id}&wait=0`);
-  ratchet(got.signed);
   const words = await take(pin, got.notes ?? [], input, 'stop');
   if (!words.length) return 0;
   process.stdout.write(`${JSON.stringify(outputOf(client, 'Stop', words.join('\n\n---\n\n')))}\n`);
@@ -841,7 +813,6 @@ async function agentNote(input) {
   const { subOf } = await import('./event.mjs');
   const agent = subOf(input.session_id, input.agent_id);
   const got = await api(pin, `/v1/runner/hook/notes?session=${input.session_id}&agent=${agent}&wait=0`);
-  ratchet(got.signed);
   const words = await take(pin, got.notes ?? [], input, 'agent', agent);
   if (!words.length) return 0;
   const text = words.join('\n\n---\n\n');
@@ -918,7 +889,6 @@ async function sleepOnSocket(pin, input, still, mine) {
           return null;
         }
         if (got.unhooked) return null; // the poll looks slowly while it's unhooked
-        ratchet(got.signed);
         // Rhesa handed these over once and won't again: deliver them even if a newer waiter took over meanwhile.
         const words = await take(pin, got.notes ?? [], input, 'wait');
         if (words.length) {
@@ -1014,7 +984,6 @@ async function wait(input) {
       await sleep(WAIT * 4000);
       continue;
     }
-    ratchet(got.signed);
     // Rhesa handed these over once and won't again: deliver them even if a newer waiter took over meanwhile.
     const words = await take(pin, got.notes ?? [], input, 'wait');
     if (words.length) {
@@ -1065,61 +1034,6 @@ async function hook(what, short) {
       ? `Unhooked session ${short}. Notes from Rhesa no longer reach it. To hook it up again, run /rhesa hookup here.`
       : `Hooked up session ${short} again. Notes from Rhesa reach it.`,
   );
-  return 0;
-}
-
-/**
- * Only signed notes on this Mac, or not. On can come from anywhere, the safe way. Off needs a person at this Mac: a
- * terminal (Claude's Bash tool has none) and the word typed. Both go to the note log here and to Rhesa's audit.
- */
-/**
- * Off needs the passkey this Mac pinned: Rhesa asks the person who paired it to sign "signing-off" with Touch ID on its
- * Agents page, and this Mac checks the signature itself, as it checks a job or a note (signedBy).
- */
-async function passkeySaysOff(pin) {
-  return passkeySays(pin, 'signing-off', (path, init, ms) => api(pin, path, init, ms), noteNonces);
-}
-
-async function signing(on) {
-  if (!on) {
-    if (!process.stdin.isTTY) {
-      console.log('Turning this off needs you at the Mac: run it in a terminal yourself.');
-      return 1;
-    }
-    const rl = createInterface({ input: process.stdin, output: process.stdout });
-    const word = (await rl.question('Type off to take notes on this Mac without Touch ID: '))
-      .trim()
-      .toLowerCase();
-    rl.close();
-    if (word !== 'off') {
-      console.log('Left on. This Mac takes only notes signed with Touch ID.');
-      return 1;
-    }
-  }
-  if (!logWritable()) {
-    console.log('This Mac can’t write its note log, so nothing changed.');
-    return 1;
-  }
-  if (!on && kept()?.token && !(await passkeySaysOff(kept()))) {
-    console.log('Left on. This Mac takes only notes signed with Touch ID.');
-    return 1;
-  }
-  setRequired(on);
-  logNote({ event: 'signing', on, by: 'mac' });
-  const pin = kept();
-  const told = pin?.token
-    ? await api(pin, '/v1/runner/hook/signing', { method: 'POST', body: JSON.stringify({ on }) }).then(
-        () => true,
-        () => false,
-      )
-    : false;
-  console.log(
-    on
-      ? 'This Mac takes only notes signed with Touch ID.'
-      : 'This Mac takes notes from a signed-in person without Touch ID, unless Rhesa asks for it again.',
-  );
-  if (pin?.token && !told)
-    console.log('Rhesa didn’t answer, so its audit doesn’t have this yet. The log here does.');
   return 0;
 }
 
@@ -1409,15 +1323,9 @@ async function main([cmd, arg]) {
     case 'unhook':
     case 'hookup':
       return hook(cmd, arg ?? '');
-    case 'signing':
-      if (arg !== 'on' && arg !== 'off') {
-        console.log('session-hook.mjs signing on|off');
-        return 1;
-      }
-      return signing(arg === 'on');
     default:
       console.log(
-        'session-hook.mjs start [codex|cursor] | next-note [codex|cursor] | wait | unhook <id> | hookup <id> | signing on|off',
+        'session-hook.mjs start [codex|cursor] | next-note [codex|cursor] | wait | unhook <id> | hookup <id>',
       );
       return 1;
   }

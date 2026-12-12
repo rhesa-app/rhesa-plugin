@@ -332,7 +332,8 @@ const STOP_KEYS = new Set(['v', 'type', 'id', 'runner', 'job', 'created', 'expir
 export const STOP_MS = 10 * 60_000;
 /**
  * Why this Mac won't stop a run on Rhesa's word, or null. The run must be one it started itself (`mine`), and the stop
- * signed by the pinned passkey whenever this Mac asks for signatures (`requireSigned`, its own setting, never Rhesa's).
+ * signed by the pinned passkey whenever this Mac asks for signatures (`requireSigned`: Face ID required here,
+ * signingRequired, never Rhesa's word).
  * A stop that carries a signature is always checked.
  */
 export function stopRefusal(stop, a, pin, { now, mine, requireSigned, seen }) {
@@ -425,7 +426,8 @@ export function restartRefusal(r, a, pin, { now, mine, seen, repos }) {
 // 'allow': Allow once on a permission prompt from Rhesa (R-221, session-hook.mjs allowRefusal).
 // 'face-id-off': the person's Face ID or Touch ID turning Face ID off for this computer's work (Face ID optional).
 // Reading has none: it is a switch on each session in Rhesa (the founder, 11 Dec 2026), never signed here.
-const DOMAINS = ['job', 'note', 'signing-off', 'stop', 'restart', 'allow', 'face-id-off'];
+// Notes without Touch ID have none either: a note is signed only while Face ID is required here (11 Dec 2026).
+const DOMAINS = ['job', 'note', 'stop', 'restart', 'allow', 'face-id-off'];
 /** The WebAuthn challenge for a job or a note: SHA-256 of "merle-<domain>", a zero byte, then its exact bytes. */
 export const challengeOf = (domain, bytes) => sha256(`merle-${domain}\0${bytes}`).toString('base64url');
 /**
@@ -461,90 +463,6 @@ export function signedBy(domain, bytes, a, pin) {
   if (!ok) return 'signature';
   return null;
 }
-
-/**
- * A change this Mac makes only with the pinned passkey (`kind`: "signing-off"): it asks Rhesa, the person
- * who paired it signs exactly that ask with Touch ID on Rhesa's page, and this Mac checks the signature itself
- * (signedBy, with the ask's own domain, so one kind never passes for another) and takes its nonce once. `ask` calls
- * Rhesa with this Mac's token. Returns the ask's bytes and the assertion, or null.
- */
-export async function passkeySays(pin, kind, ask, nonces, say = console.log, exit = process.exit) {
-  let made;
-  try {
-    made = await ask('/v1/runner/hook/signing-off', { method: 'POST', body: JSON.stringify({ kind }) });
-  } catch (err) {
-    say(typeof err?.shown === 'string' ? err.shown : NO_ANSWER);
-    return null;
-  }
-  // Given up on here (an ask it won't take, an error, a bad signature, ten minutes, Ctrl-C, the terminal closed or the
-  // process told to stop): Rhesa drops the ask, so nobody signs it later for a change this Mac never made (the third and
-  // fourth reads). Once stopped, nothing it hears after counts: the assertion is never returned.
-  const drop = () =>
-    ask(`/v1/runner/hook/signing-off/${encodeURIComponent(made?.id)}/drop`, {
-      method: 'POST',
-      body: '{}',
-    }).catch(() => {});
-  let o;
-  try {
-    o = JSON.parse(made.canonical);
-  } catch {}
-  const now = Date.now();
-  if (o?.type !== kind || o.runner !== pin.runner || o.id !== made.id || !(o.expires > now)) {
-    await drop();
-    return null;
-  }
-  const domain = kind;
-  stopped = false;
-  const stop = () => {
-    stopped = true;
-    void drop().finally(() => exit(130));
-  };
-  const signals = ['SIGINT', 'SIGHUP', 'SIGTERM'];
-  for (const s of signals) process.once(s, stop);
-  try {
-    say(
-      `Confirm it on Rhesa’s Agents page, signed in as the person who paired ${HERE}, with your passkey. Waiting up to 10 minutes…`,
-    );
-    while (Date.now() < o.expires && !stopped) {
-      let got;
-      try {
-        got = await ask(`/v1/runner/hook/signing-off/${encodeURIComponent(made.id)}?wait=25`, {}, 40_000);
-      } catch (err) {
-        // Run out while it waited, or Rhesa stopped answering: said, and dropped either way.
-        say(Date.now() >= o.expires ? RAN_OUT : typeof err?.shown === 'string' ? err.shown : NO_ANSWER);
-        await drop();
-        return null;
-      }
-      if (stopped) return null;
-      if (!got.assertion) continue;
-      const why = signedBy(domain, made.canonical, got.assertion, pin);
-      if (why) {
-        say(`That signature didn’t pass on ${HERE} (${why}).`);
-        await drop();
-        return null;
-      }
-      let fresh = false;
-      try {
-        fresh = typeof o.nonce === 'string' && nonces.take(o.nonce, o.expires, Date.now());
-      } catch {}
-      if (!fresh) {
-        await drop();
-        return null;
-      }
-      return stopped ? null : { canonical: made.canonical, assertion: got.assertion };
-    }
-    if (stopped) return null;
-    say(RAN_OUT);
-    await drop();
-    return null;
-  } finally {
-    for (const s of signals) process.removeListener(s, stop);
-  }
-}
-const NO_ANSWER = `Rhesa didn’t answer. Try again when ${HERE} is online.`;
-const RAN_OUT = 'Nobody signed it in 10 minutes. Run this again.';
-/** Set once a person stopped a wait for their passkey (Ctrl-C and the like): nothing turns on after it. */
-let stopped = false;
 
 // --- Pairing: the token and the pinned key, never on disk in the clear on a Mac. Tests point it at a file instead. ---
 const KEYCHAIN = 'merle-runner';
@@ -802,7 +720,7 @@ export const kept = () => {
  */
 export const keep = (v) => {
   guardHome(true);
-  // The store it paired with, so an update (requireSigned beside the pin) stays where the pairing is.
+  // The store it paired with, so an update of the pin stays where the pairing is.
   const where = storeOf(process.platform, process.env, config());
   secretStore(where).write(v);
   if (where.kind === 'test') return;
@@ -823,34 +741,33 @@ export const takesJobs = (pin) =>
   ['passkey', 'server'].includes(pin.kind ?? 'passkey');
 
 // --- Settings: the allow-list, on this Mac only. ---
+/** Where this machine kept its own "signed notes only" setting until 11 Dec 2026 (session-hook.mjs signing). */
+const OLD_SIGNING = join(HOME, 'session-hooks.json');
 /**
- * This Mac's own settings for notes and stops (session-hook.mjs writes them). Fails closed: a file that's there but
- * won't read or parse asks for signatures.
+ * The per-machine "signed notes only" setting is gone (the founder's model, 11 Dec 2026): a note is signed only while
+ * Face ID is required for this computer's work. What it left (its file, and `requireSigned` beside the pin) is deleted
+ * as the runner starts, and never read.
  */
-export const HOOK_SETTINGS = join(HOME, 'session-hooks.json');
-export const hookSettings = () => {
-  let raw;
+export function forgetSigning(read = kept, write = keep) {
+  rmSync(OLD_SIGNING, { force: true });
   try {
-    raw = readFileSync(HOOK_SETTINGS, 'utf8');
-  } catch (err) {
-    return err?.code === 'ENOENT' ? {} : { requireSigned: true };
-  }
-  try {
-    const v = JSON.parse(raw);
-    if (v && typeof v === 'object' && !Array.isArray(v)) return v;
+    const k = read();
+    if (!k || !('requireSigned' in k)) return;
+    // Read again just before it's written, as applyFaceId does: a pairing or a Face ID on written in between is never
+    // overwritten (#1040 review), only that same pairing's old mark taken off.
+    const cur = read();
+    if (!cur || cur.runner !== k.runner || !('requireSigned' in cur)) return;
+    const { requireSigned: _, ...rest } = cur;
+    write(rest);
   } catch {}
-  return { requireSigned: true };
-};
+}
 /**
- * Whether this computer takes only signed notes and stops. Kept twice: in the settings file and with the pairing in its
- * store, so deleting the file can't turn it off. Either one says on, it's on. A pairing with no pinned passkey (code
- * pairing, not built) takes only signed ones, so none at all.
+ * Whether this computer takes only signed notes and stops: while Face ID is required for its work (`requireFaceId`,
+ * pinned at pairing and lifted only by its passkey), and with no key it could pin, none at all.
  */
 export const signingRequired = () => {
-  if (hookSettings().requireSigned) return true;
   const k = kept();
-  // Face ID required for this computer's work: notes and stops need it too (#676's independent read, M3).
-  return k?.requireSigned === true || k?.requireFaceId === true || (!!k && !takesJobs(k));
+  return k?.requireFaceId === true || (!!k && !takesJobs(k));
 };
 
 // --- Session reading (docs/sessions.md, Session reading): a switch on each session in Rhesa (the founder, 11 Dec 2026:
@@ -4316,6 +4233,7 @@ async function run() {
   process.env.PATH = absolutePath(process.env.PATH);
   privateFolder(HOME); // nobody else can change what it keeps, or what the service runs
   log({ event: 'runner started' }); // throws if the log can't be written: nothing runs without it
+  forgetSigning(); // the old per-machine "signed notes only" setting, gone (11 Dec 2026)
   watchSpool();
   for (;;) {
     const wait = await tick();
