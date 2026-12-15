@@ -1,6 +1,6 @@
 // `/rhesa doctor`: checks a deployed product end to end, the way a customer's browser reaches it (Node 18+).
 // Run: node doctor.mjs --product your-product --site https://your-site.example [--endpoint <Rhesa's address>]
-// With MERLE_IDENTITY_SECRET set it also signs a test customer and checks the edge accepts the token; with
+// With RHESA_IDENTITY_SECRET set (or MERLE_IDENTITY_SECRET, as it was) it also signs a test customer and checks the edge accepts the token; with
 // MERLE_TEST_TOKEN (a provider JWT copied from the browser) it checks that instead. Neither is ever printed.
 // Nothing is filed: the origin check sends an empty message the edge refuses before it reads it.
 import { createHmac } from 'node:crypto';
@@ -117,7 +117,7 @@ export async function doctor(o, f = fetch) {
     out.push({
       ok: null,
       what: 'Sign-in not checked',
-      fix: 'Set MERLE_IDENTITY_SECRET (your own sign-in) or MERLE_TEST_TOKEN (a provider token) to check it.',
+      fix: 'Set RHESA_IDENTITY_SECRET (your own sign-in) or RHESA_TEST_TOKEN (a provider token) to check it.',
     });
   else {
     const me = await get(`${api}/me/messages`, { headers: { origin: site, 'x-merle-user': token } });
@@ -143,12 +143,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
     console.error('Run: node doctor.mjs --product <id> --site <your site> [--endpoint <Rhesa’s address>]');
     process.exit(1);
   }
+  // Under either name: a product set up before the rename keeps the one it has.
+  const secret = process.env.RHESA_IDENTITY_SECRET || process.env.MERLE_IDENTITY_SECRET;
+  const token = process.env.RHESA_TEST_TOKEN || process.env.MERLE_TEST_TOKEN;
   const results = await doctor({
     endpoint: values.endpoint ?? ENDPOINT,
     product: values.product,
     site: values.site,
-    ...(process.env.MERLE_IDENTITY_SECRET ? { secret: process.env.MERLE_IDENTITY_SECRET } : {}),
-    ...(process.env.MERLE_TEST_TOKEN ? { token: process.env.MERLE_TEST_TOKEN } : {}),
+    ...(secret ? { secret } : {}),
+    ...(token ? { token } : {}),
   });
   for (const r of results)
     console.log(

@@ -597,28 +597,35 @@ export function allowHost(policy, host) {
   return changed ? parts.join('; ') : policy;
 }
 
+/** The identity secret's name in the product's own environment. One set up before the rename keeps the name its server reads. */
+const SECRET = 'RHESA_IDENTITY_SECRET';
+const OLD_SECRET = 'MERLE_IDENTITY_SECRET';
+
 const SIGNER = {
   esm: (
+    secretName,
     ts,
   ) => `// Rhesa: who the signed-in customer is, for <rhesa-feedback user="…">. Server only: the secret never reaches
-// the browser. Set MERLE_IDENTITY_SECRET where your other server secrets live (Rhesa gives you the value).
+// the browser. Set ${secretName} where your other server secrets live (Rhesa gives you the value).
 // The token is base64url(payload).base64url(HMAC-SHA256(secret, payload)); it lasts an hour, so sign one per page.
 import { createHmac } from 'node:crypto';
 
 export function rhesaUser(u${ts ? ': { id: string; name?: string; email?: string; company?: string; plan?: string }' : ''})${ts ? ': string | undefined' : ''} {
-  const secret = process.env.MERLE_IDENTITY_SECRET;
+  const secret = process.env.${secretName};
   if (!secret) return undefined; // not set yet: the feedback button still works, without Your messages
   const payload = Buffer.from(JSON.stringify({ ...u, exp: Math.floor(Date.now() / 1000) + 3600 })).toString('base64url');
   return \`\${payload}.\${createHmac('sha256', secret).update(payload).digest('base64url')}\`;
 }
 `,
-  cjs: () => `// Rhesa: who the signed-in customer is, for <rhesa-feedback user="…">. Server only: the secret never reaches
-// the browser. Set MERLE_IDENTITY_SECRET where your other server secrets live (Rhesa gives you the value).
+  cjs: (
+    secretName,
+  ) => `// Rhesa: who the signed-in customer is, for <rhesa-feedback user="…">. Server only: the secret never reaches
+// the browser. Set ${secretName} where your other server secrets live (Rhesa gives you the value).
 // The token is base64url(payload).base64url(HMAC-SHA256(secret, payload)); it lasts an hour, so sign one per page.
 const { createHmac } = require('node:crypto');
 
 function rhesaUser(u) {
-  const secret = process.env.MERLE_IDENTITY_SECRET;
+  const secret = process.env.${secretName};
   if (!secret) return undefined; // not set yet: the feedback button still works, without Your messages
   const payload = Buffer.from(JSON.stringify({ ...u, exp: Math.floor(Date.now() / 1000) + 3600 })).toString('base64url');
   return \`\${payload}.\${createHmac('sha256', secret).update(payload).digest('base64url')}\`;
@@ -648,13 +655,13 @@ declare module 'react' {
 `;
 
 const SECRET_HOME = {
-  fly: 'In Fly: run `fly secrets import`, paste `MERLE_IDENTITY_SECRET=<the value>`, then press Ctrl-D (it stays out of your shell history).',
-  cloudflare:
-    'In Cloudflare: `npx wrangler secret put MERLE_IDENTITY_SECRET`, and paste the value at the prompt.',
-  vercel:
-    'In Vercel: Project → Settings → Environment Variables, add MERLE_IDENTITY_SECRET for Production and Preview.',
-  netlify: 'In Netlify: Site configuration → Environment variables, add MERLE_IDENTITY_SECRET.',
-  server: 'Where your server reads its other secrets (its environment), as MERLE_IDENTITY_SECRET.',
+  fly: (n) =>
+    `In Fly: run \`fly secrets import\`, paste \`${n}=<the value>\`, then press Ctrl-D (it stays out of your shell history).`,
+  cloudflare: (n) => `In Cloudflare: \`npx wrangler secret put ${n}\`, and paste the value at the prompt.`,
+  vercel: (n) =>
+    `In Vercel: Project → Settings → Environment Variables, add ${n} for Production and Preview.`,
+  netlify: (n) => `In Netlify: Site configuration → Environment variables, add ${n}.`,
+  server: (n) => `Where your server reads its other secrets (its environment), as ${n}.`,
 };
 
 const PROVIDER_NAME = { clerk: 'Clerk', supabase: 'Supabase', auth0: 'Auth0', firebase: 'Firebase' };
@@ -742,12 +749,14 @@ export function plan(root, d, o) {
     identity = { provider: 'custom' };
     const s = d.server;
     if (s) {
+      const env = d.envExample ? (read(join(root, d.envExample)) ?? '') : '';
+      const secret = `${env}${now(s.file) ?? ''}`.includes(OLD_SECRET) ? OLD_SECRET : SECRET;
       edit(
         s.file,
-        SIGNER[s.file.endsWith('.cjs') ? 'cjs' : 'esm'](s.file.endsWith('.ts')),
+        SIGNER[s.file.endsWith('.cjs') ? 'cjs' : 'esm'](secret, s.file.endsWith('.ts')),
         'Signs the signed-in customer for the feedback button, on the server.',
       );
-      secrets.push({ name: 'MERLE_IDENTITY_SECRET', where: SECRET_HOME[d.secretsHome] });
+      secrets.push({ name: secret, where: SECRET_HOME[d.secretsHome](secret) });
       const inPage = ['nextjs', 'remix', 'sveltekit'].includes(s.kind);
       todos.push(
         inPage
@@ -755,11 +764,10 @@ export function plan(root, d, o) {
           : `Wire the customer: add a route to the server near ${s.entry ?? s.file} that answers the signed-in customer's rhesaUser({ id, name, email }) as text (401 when signed out), and on the page set it once it's there: document.querySelector('rhesa-feedback')?.setAttribute('user', token).`,
       );
       if (d.envExample) {
-        const env = read(join(root, d.envExample)) ?? '';
-        if (!env.includes('MERLE_IDENTITY_SECRET'))
+        if (!env.includes(secret))
           edit(
             d.envExample,
-            `${env.replace(/\n?$/, '\n')}# Rhesa: signs customers for the feedback button. The value comes from Rhesa; never commit it.\nMERLE_IDENTITY_SECRET=\n`,
+            `${env.replace(/\n?$/, '\n')}# Rhesa: signs customers for the feedback button. The value comes from Rhesa; never commit it.\n${secret}=\n`,
             'Names the one secret to set (no value).',
           );
       }
@@ -782,7 +790,7 @@ export function plan(root, d, o) {
       todos.push(`Ask for the ${P} audience and put it in merle.yml under identity.`);
     const how = {
       clerk:
-        "In Clerk, add a JWT template named merle with aud set to merle. On the page: user={await getToken({ template: 'merle' })}.",
+        "In Clerk, add a JWT template named merle with aud set to merle (Rhesa’s old name, so write it as shown). On the page: user={await getToken({ template: 'merle' })}.",
       supabase:
         'Supabase must sign with asymmetric keys (Project Settings → JWT Keys). On the page: user={session.access_token}.',
       auth0: 'On the page: user={accessToken} for your API (the audience above).',
@@ -798,6 +806,7 @@ export function plan(root, d, o) {
   const y = [
     '# Rhesa reads this from your default branch. Only what it can’t find on its own; a line it can’t use',
     `# shows as a Setup line in Rhesa’s side menu. ${DOCS}#merle-yml`,
+    '# Keep this file’s name: merle is Rhesa’s old name, and Rhesa looks for it here.',
     `product: ${o.product}`,
     ...(name
       ? [`name: ${JSON.stringify(name)}${d.app?.name && !o.name ? `  # from ${d.app.name.source}` : ''}`]
@@ -994,7 +1003,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
       keepMessage(
         root,
         'Tell Rhesa when a deploy reaches production',
-        `Rhesa asks customers if a fix works once it's live. This line tells it the deployed commit, and it can't fail the deploy.\n\nIt needs the MERLE_DEPLOY_TOKEN secret where the deploy runs: in Rhesa, Settings → the product → More → Deploys.\n\nChanged: ${wrote.join(', ')}`,
+        `Rhesa asks customers if a fix works once it's live. This line tells it the deployed commit, and it can't fail the deploy.\n\nIt needs the MERLE_DEPLOY_TOKEN secret (Rhesa’s old name, kept as it is) where the deploy runs: in Rhesa, Settings → the product → More → Deploys.\n\nChanged: ${wrote.join(', ')}`,
       );
       console.log(JSON.stringify({ ...shown, wrote }, null, 2));
     } else console.log(JSON.stringify(shown, null, 2));

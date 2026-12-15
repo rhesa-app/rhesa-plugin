@@ -114,7 +114,7 @@ nobody can answer, stop and say what's missing.
 
    Then tell them: in Rhesa, open Settings → the product → More → **Deploys**, make a token, and save it as a secret named
    `MERLE_DEPLOY_TOKEN` where the deploy runs (the CI's secrets, or the shell that deploys). It goes nowhere else: never in
-   a file, a commit or this chat. Until it's set, the line says Rhesa didn't hear and the deploy carries on.
+   a file, a commit or this chat. `merle` is Rhesa's old name: deploys already use it. Until it's set, the line says Rhesa didn't hear and the deploy carries on.
 
 ### /rhesa init deploy
 
@@ -123,7 +123,7 @@ Only the deploy line, for a repo that has the feedback button already. Step 2, t
 
 ### /rhesa init names
 
-Only when the person asks for it. It adds who the customer is, and `merle.yml`. Start from step 1, on a new branch
+Only when the person asks for it. It adds who the customer is, and `merle.yml` (`merle` is Rhesa's old name: keep the file's). Start from step 1, on a new branch
 (`git switch -c rhesa-customer-names`, or `git switch -c rhesa-customer-names-2` if that's taken), and add `--full` to
 `plan` and `write`. Then, for each todo:
 

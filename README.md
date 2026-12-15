@@ -61,7 +61,7 @@ To add customers' names later, run `/rhesa init names`.
 Rhesa waits for the deploy, then asks customers if the fix works. `/rhesa init` finds your deploy command in
 `package.json`, a deploy script or a workflow, and offers to add one line after it. It changes nothing unless you say yes,
 and the line can't fail your deploy. Vercel and Netlify deploying from Git, and GitHub Actions environments, tell GitHub already, so
-it adds nothing there. A workflow gets the line only for runs your team starts: a push to the default branch or a tag, a release or a manual run. Make the token in Rhesa, in Settings → your product → More → Deploys, and save it as `MERLE_DEPLOY_TOKEN` where the deploy runs. For a repo that
+it adds nothing there. A workflow gets the line only for runs your team starts: a push to the default branch or a tag, a release or a manual run. Make the token in Rhesa, in Settings → your product → More → Deploys, and save it as `MERLE_DEPLOY_TOKEN` where the deploy runs (`merle` is Rhesa's old name: deploys already use it). For a repo that
 has the feedback button already, run `/rhesa init deploy`.
 
 An agent that deploys can say so itself, with `report_deploy`, if its token may. The plugin also has a hook: after a Bash
