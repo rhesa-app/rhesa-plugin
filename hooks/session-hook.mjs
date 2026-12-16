@@ -1442,7 +1442,7 @@ export const stopsMs = (t) => {
  * exactly, and everything else scrubbed as session reading scrubs. Returns the text, the labels it used, the spans held
  * back in it and why, and `same`: nothing was held back, and the labels turn back into exactly this line.
  */
-function shownLine(l, s, where, typed = false, shell = null) {
+function shownLine(l, s, where, typed = false, shell = null, labelled = true) {
   const why = new Set();
   const spans = [];
   const add = (from, to, kind, extra = {}) => {
@@ -1473,6 +1473,12 @@ function shownLine(l, s, where, typed = false, shell = null) {
         const end = at + m[0].length;
         const rest = pathFrom(end);
         if (spans.some((x) => at < x.e && end > x.s)) continue;
+        // A tool read neither as a shell nor as a file (an MCP tool's input as JSON): how it reads a path is unknown,
+        // so a folder in it is never a label, and the call is outside.
+        if (!labelled) {
+          why.add('outside');
+          continue;
+        }
         // Read as the shell reads it, or it's outside: what follows must start a new part ("/"), and the match must
         // start its own path, never continue a quoted one.
         if (rest === null || (rest && !rest.startsWith('/')) || !startsPath(l, at) || unsure(at)) {
@@ -1617,14 +1623,34 @@ export function promptWords(tool, input, scrubber, cwd = '', place = {}) {
   // A file as it reads inside the session's folder, never the folders above it (they can hold a person's name).
   // A path outside the folder shows only its name: then what's shown isn't what runs, so the prompt counts as hidden
   // and Allow once isn't offered (the automated review's further Medium 1). Nor through a link out of the folder.
+  // Checked against the session's real folder, whether or not it has a label (a folder reached through a link has
+  // none); with no absolute folder to check against, the file is outside.
   let outside = false;
+  // A session in "/", the home folder or a folder above it holds the account's own files (.ssh, …): every file there
+  // is outside. The home folder as the labels read it (placeOf). Compared by the disk's own identity (dev and inode),
+  // never by spelling: a case-insensitive disk or another alias names the same folder differently. Any error: broad.
+  const broad = (() => {
+    try {
+      const c = statSync(resolve(cwd));
+      for (let d = realpathSync(resolve(place?.home ?? homedir())); ; d = dirname(d)) {
+        const x = statSync(d);
+        if (x.dev === c.dev && x.ino === c.ino) return true;
+        if (d === dirname(d)) return false;
+      }
+    } catch {
+      return true;
+    }
+  })();
   const at = (f) => {
     const r = typeof f === 'string' && cwd && isAbsolute(f) ? relative(cwd, f) : str(f);
     if (
       r &&
+      !broad &&
       !r.startsWith('..') &&
       !isAbsolute(r) &&
-      (!where.project || insideFolder(where.project, resolve(where.project, r), r))
+      typeof cwd === 'string' &&
+      isAbsolute(cwd) &&
+      insideFolder(resolve(cwd), resolve(cwd, r), r)
     )
       return r;
     outside = true;
@@ -1720,7 +1746,7 @@ export function promptWords(tool, input, scrubber, cwd = '', place = {}) {
     const line = r.stops
       ? { text: stopsAfter(i.timeout), marks: [], why: new Set(), labels: new Set(), same: true }
       : r.scrub
-        ? shownLine(r.t, s, where, typed, r.command ? shell : null)
+        ? shownLine(r.t, s, where, typed, r.command ? shell : null, !!known)
         : {
             text: r.t,
             marks: [...r.t.matchAll(new RegExp(LABEL_LIKE.source, 'gi'))].map((m) => [
