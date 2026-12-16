@@ -21,12 +21,16 @@ import { createHash } from 'node:crypto';
 import {
   appendFileSync,
   closeSync,
-  lstatSync,
+  constants,
+  fstatSync,
+  linkSync,
   mkdirSync,
   openSync,
   readFileSync,
+  readSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -105,31 +109,68 @@ const HELPER_POLITE = 3;
 /**
  * Under the session's own pause, a helper's refusal is polite (deny alone) its first few times, then ends its turn: a
  * helper that ignores "end your turn" can't keep the session making model calls (the security lens). Each counted
- * marker counts only for this pause: one older than the session's pause file is from a pause before, and is made again
- * (taken away, then made new, never following a link put in its place).
+ * marker counts only for this pause: it holds this pause's stamp (pauseStamp), and one holding another is from a pause
+ * before, so it is made again (taken away, then made new, never following a link put in its place). Never by times: a
+ * wall clock that steps back after the pause was written (a virtual machine's clock set again) made this pause's own
+ * markers look older than it, and the helper's refusals stayed polite.
  */
 const helperPolite = (session, agent) => {
-  let since = 0;
-  try {
-    since = statSync(join(HOME, 'sessions', `${session}.paused`)).mtimeMs;
-  } catch {}
+  const stamp = pauseStamp(session);
   for (let k = 1; k <= HELPER_POLITE; k++) {
     const marker = join(HOME, 'sessions', `${session}.${agent}.${k}.held`);
+    if (stampOf(marker) === stamp) continue;
+    const tmp = `${marker}.${process.pid}.tmp`;
     try {
-      if (lstatSync(marker).mtimeMs >= since) continue;
-    } catch {}
-    try {
+      rmSync(tmp, { force: true });
+      writeFileSync(tmp, stamp, { mode: 0o600, flag: 'wx' });
       rmSync(marker, { force: true });
-      closeSync(openSync(marker, 'wx', 0o600));
+      // Linked in whole, so another of its calls never reads a marker half made.
+      linkSync(tmp, marker);
       return true;
     } catch (err) {
       // Another of its calls made this one first (two tools at once): this one takes the next, never a harder refusal.
       if (err?.code === 'EEXIST') continue;
       return false; // one it can't make counts as spent: refusing harder is the safe way
+    } finally {
+      try {
+        rmSync(tmp, { force: true });
+      } catch {} // a folder put where its file goes: the count already said what it says
     }
   }
   return false;
 };
+/**
+ * A small regular file of its own, read from one open descriptor: never through a link, never waiting on a FIFO put in
+ * its place, never more than `max` bytes; its stat and bytes, or null for anything else.
+ */
+const readSmall = (at, max) => {
+  let fd;
+  try {
+    fd = openSync(at, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > max) return null;
+    const buf = Buffer.alloc(max + 1);
+    const n = readSync(fd, buf, 0, max + 1, 0);
+    return n > max ? null : { st, bytes: buf.subarray(0, n) };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined)
+      try {
+        closeSync(fd);
+      } catch {}
+  }
+};
+/**
+ * This pause as the disk holds it: the file the runner wrote for it (a new one each pause, renamed into place) and its
+ * words, as a hash. One that can't be read has the stamp "", so the count goes on as it would.
+ */
+const pauseStamp = (session) => {
+  const r = readSmall(join(HOME, 'sessions', `${session}.paused`), 4096);
+  return r ? createHash('sha256').update(`${r.st.dev}:${r.st.ino}:`).update(r.bytes).digest('hex') : '';
+};
+/** What a marker holds (a stamp is 64 hex characters: anything longer is no stamp); null when it can't be read. */
+const stampOf = (marker) => readSmall(marker, 64)?.bytes.toString('utf8') ?? null;
 
 const WHY =
   'Paused from Rhesa by the person who paired this Mac. No tool runs until they press Resume on this session in Rhesa, under Agents.';
@@ -195,7 +236,11 @@ function main() {
   // Inside a teammate held by its own pause, a deny alone: `continue: false` there was never tried on Claude Code and
   // could end the session's own turn, which goes on while one teammate is held.
   // Under its own pause, a helper's refusal is always a deny alone; under the session's, a deny alone a few times first.
-  const polite = first || (agent ? held === agent || helperPolite(session, agent) : false);
+  // The deny is decided here whatever the count does: a count that throws is the harder refusal, never no answer.
+  let polite = false;
+  try {
+    polite = first || (agent ? held === agent || helperPolite(session, agent) : false);
+  } catch {}
   process.stdout.write(`${JSON.stringify(polite ? FIRST : PAUSED)}\n`);
 }
 
