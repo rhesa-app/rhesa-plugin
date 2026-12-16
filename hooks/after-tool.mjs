@@ -3,13 +3,14 @@
  * After a tool (Claude Code's PostToolUse and PostToolUseFailure, every tool), when the person types (UserPromptSubmit),
  * or when Claude waits for them (the idle_prompt notification): if this session was waiting at the Mac on a permission
  * prompt (session-hook.mjs `waiting` left its marker), that prompt is over, so Rhesa stops showing it waiting. After a
- * tool, only the tool the prompt asked about counts: another one finishing alongside it doesn't.
+ * tool, only the tool the prompt asked about counts: another one finishing alongside it doesn't. After a tool, too, a
+ * prompt for exactly that call still waiting on Today (session-hook.mjs `ran`) was answered on the computer itself.
  *
  * Runs after every tool, so it loads nothing unless the marker is there: one look at a file, then out. Only then does it
  * load the session hook and tell Rhesa, with a short timeout. After post_update it also tells Rhesa where an agent's ask
  * was made (askedHere). It prints nothing and decides nothing about any tool.
  */
-import { readFileSync, statSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -75,9 +76,16 @@ async function main() {
     marker = false;
   }
   const afterTool = input.hook_event_name === 'PostToolUse' || input.hook_event_name === 'PostToolUseFailure';
+  // A prompt for this very call still on Today (session-hook.mjs `ran`): the person answered it on the computer.
+  let prompts = false;
+  if (afterTool)
+    try {
+      prompts = readdirSync(join(HOME, 'sessions')).some((n) => n.startsWith(`${session}.prompt-`));
+    } catch {}
   await Promise.all([
     asked,
     marker ? import('./session-hook.mjs').then((h) => h.answered(input, !afterTool)) : null,
+    prompts ? import('./session-hook.mjs').then((h) => h.ran(input)) : null,
   ]);
 }
 

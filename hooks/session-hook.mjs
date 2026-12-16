@@ -20,22 +20,27 @@
  * Nothing here answers a permission prompt: the only output is words for Claude, labelled as the founder's.
  */
 import { spawnSync } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import {
   accessSync,
   appendFileSync,
+  closeSync,
   constants,
   existsSync,
+  fstatSync,
   linkSync,
+  lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { hostname } from 'node:os';
+import { homedir, hostname } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -627,7 +632,11 @@ async function start(input, client) {
       : []),
     ...briefLine(r.coordination),
   ].join(' ');
-  process.stdout.write(`${JSON.stringify(outputOf(client, 'SessionStart', context))}\n`);
+  // Claude Code's own: the person reads it on screen, once, when no prompt can go to Rhesa for this computer's key.
+  const key = client === undefined ? keyWords() : null;
+  process.stdout.write(
+    `${JSON.stringify({ ...outputOf(client, 'SessionStart', context), ...(key ? { systemMessage: key } : {}) })}\n`,
+  );
   return 0;
 }
 
@@ -1063,25 +1072,561 @@ const keysSorted = (o) =>
       : v,
   );
 /** The exact call, as bytes an answer is bound to: the tool and its whole input, keys sorted. */
+/**
+ * This computer's own key for prompt hashes, made once and never sent: Rhesa only compares a prompt's hash and signs it
+ * back, so keyed, a short call (a guessable name in a folder that can name people, or a hidden part) can't be confirmed
+ * by guessing it. Made aside and linked in, so two hooks starting at once read the same key.
+ */
+const KEY_REFUSED = 'prompt-key refused';
+const KEY_UNMADE = 'prompt-key not made';
+/**
+ * What the person reads when no prompt can go to Rhesa for its key: at the session's start (Claude Code 2.1.348 shows a
+ * SessionStart hook's systemMessage, and nothing a PermissionRequest hook says without a decision).
+ */
+const KEY_WORDS = {
+  [KEY_REFUSED]:
+    "Rhesa can't send permission prompts: its prompt-key file must be your own, mode 600, not a link. Delete it and the next prompt makes a new one.",
+  [KEY_UNMADE]: "Rhesa couldn't make its prompt-key file. The next prompt tries again.",
+};
+/** The words for this computer's key as it is now, or null when it is fine (made here when there is none). */
+const keyWords = () => {
+  try {
+    promptKey();
+    return null;
+  } catch (e) {
+    return KEY_WORDS[e?.message] ?? null;
+  }
+};
+const promptKey = () => {
+  const f = join(HOME, 'prompt-key');
+  // Read through the open file only: a regular file of this account's, mode 600, never a link (O_NOFOLLOW).
+  const read = (at = f) => {
+    let fd;
+    try {
+      fd = openSync(at, constants.O_RDONLY | constants.O_NOFOLLOW);
+    } catch (e) {
+      if (e?.code === 'ENOENT') return null;
+      throw new Error(KEY_REFUSED);
+    }
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile() || st.uid !== process.getuid() || (st.mode & 0o777) !== 0o600)
+        throw new Error(KEY_REFUSED);
+      return readFileSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  };
+  const aside = (end) => `${f}.${process.pid}.${randomBytes(4).toString('hex')}.${end}`;
+  // A new key made aside and linked in, never over one: two hooks starting at once both read the one that landed. A
+  // moment with none (another hook moving a bad one aside) is waited out, a few milliseconds at most.
+  const placed = () => {
+    const tmp = aside('new');
+    mkdirSync(HOME, { recursive: true, mode: 0o700 });
+    writeFileSync(tmp, randomBytes(32), { mode: 0o600, flag: 'wx' });
+    try {
+      linkSync(tmp, f);
+    } catch {}
+    rmSync(tmp, { force: true });
+    for (let n = 0; n < 50; n++) {
+      const key = read();
+      if (key) return key;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2); // honesty: a 2 ms pause in a hook; moves no stage
+    }
+    return null;
+  };
+  let key = read();
+  if (key && key.length !== 32) {
+    // The wrong length: moved aside, and a new one linked in. Should another hook have just put a good one there, the
+    // one moved is that one: it goes back, and both use it.
+    const old = aside('old');
+    try {
+      renameSync(f, old);
+      if (read(old)?.length === 32) linkSync(old, f);
+    } catch {}
+    rmSync(old, { force: true });
+    key = null;
+  }
+  if (!key) {
+    try {
+      key = placed();
+    } catch (e) {
+      if (e?.message === KEY_REFUSED) throw e; // one landed, and it isn't one to use
+    }
+    if (!key) throw new Error(KEY_UNMADE);
+  }
+  if (key.length !== 32) throw new Error(KEY_REFUSED);
+  return key;
+};
 export const promptHash = (tool, input) =>
-  createHash('sha256')
+  createHmac('sha256', promptKey())
     .update(keysSorted({ tool_input: input ?? null, tool_name: tool }))
     .digest('hex');
 const str = (v) => (typeof v === 'string' ? v : v === undefined || v === null ? '' : JSON.stringify(v));
+
+// --- What a prompt may show exactly (R-221 follow-ups; the founder, 15 Dec 2026: "why can't I accept something like
+// this"). The scrubber reads a command as session reading does, so it hid harmless parts: tool folders, the session's
+// own files, its folder, a plain timeout. These rules show exactly what is provably harmless, by structure, and nothing
+// by look. ---
+
+/** Folders tools make, shown as they are wherever a path names one whole: no person, key or number is in their names. */
+const TOOL_FOLDERS = [
+  'node_modules',
+  '.bin',
+  '.pnpm',
+  '.git',
+  '.github',
+  '.claude',
+  '.vscode',
+  '.cache',
+  '.next',
+  '.turbo',
+  '.wrangler',
+  '.venv',
+  '__pycache__',
+  '__tests__',
+  '__snapshots__',
+  '__mocks__',
+];
+/** Keys whose value shows when it is a plain whole number up to this: Bash's timeout, in milliseconds, at most ten minutes. */
+const NUMERIC = { Bash: { timeout: 600_000 } };
 /**
- * What the person reads on Today: a command as it is, an edit as its file and what changes, anything else as its tool
- * and input. Scrubbed as session reading scrubs (names, numbers, emails, tokens), then cut to PROMPT_MAX; `whole` says
- * whether nothing was cut, since an allow is only for words shown whole.
+ * Fixed labels for the folders this computer knows itself (the lead, 15 Dec 2026): this account's home folder, the
+ * session's folder and the session's own scratch folder, as Claude Code names them in the hook's input. Each stands for
+ * exactly one string, swapped only as whole path parts and turned back before anything is decided, so the words stay
+ * exactly what runs while the account's name, usually a person's, never leaves.
  */
-export function promptWords(tool, input, scrubber, cwd = '') {
+export const LABELS = ['beside', 'home', 'project', 'scratch'];
+/** Why a prompt can't be allowed from Rhesa, by name: the page says them in plain words (copy-prompts.ts). */
+export const HIDDEN_WHY = [
+  'name',
+  'email',
+  'phone',
+  'number',
+  'id',
+  'outside',
+  'characters',
+  'key',
+  'label',
+  'place',
+  'gone',
+];
+/** What ends a path in a command: a space, a quote, or the shell's own signs. */
+const PATH_END = String.raw`[\s'"\x60;&|<>():]`;
+const PATH_START = String.raw`(?<=^|[\s'"\x60=:;&|<>(])`;
+/**
+ * The rest of the shell word from `at`, as the shell joins it: quotes taken out, the quote state there read from the
+ * line's start. Null when the shell would expand or escape anything in it (a backslash, `$`, a backtick, a glob or a
+ * brace), a quote stays open, or a backslash comes before it on the line (the quote state could be misread): then what
+ * follows a label is outside it, whatever it looks like.
+ */
+export function wordFrom(l, at) {
+  let q = '';
+  for (let i = 0; i < at; i++) {
+    const c = l[i];
+    if (q) {
+      if (c === q) q = '';
+    } else if (c === '\\') return null;
+    else if (c === "'" || c === '"') q = c;
+  }
+  let out = '';
+  for (let i = at; i < l.length; i++) {
+    const c = l[i] ?? '';
+    if (q) {
+      if (c === q) q = '';
+      else if (q === '"' && /[\\$`]/.test(c)) return null;
+      else out += c;
+    } else if (c === "'" || c === '"') q = c;
+    else if (/[\s;&|<>()]/.test(c)) break;
+    else if (/[\\$`*?[\]{}]/.test(c)) return null;
+    else out += c;
+  }
+  return q ? null : out;
+}
+/** What can change how the shell reads what follows: a backslash, $'…', $(…), ${…}, a backtick or a here-document. */
+const SHELL_UNSURE = /\\|\$'|\$\(|\$\{|`|<</;
+/**
+ * ".." as a part of a path: a quote, slash, space, "=", ":" or one of ; & | ( ) < > (where a word ends), or the row's
+ * start or end, on each side.
+ */
+const DOTDOT = /(?:^|['"/\s=:;&|()<>])\.\.(?=['"/\s=:;&|()<>]|$)/m;
+/** Whether a row closes every quote it opens (no backslash in it: SHELL_UNSURE refuses those first). */
+const quotesClosed = (row) => {
+  let q = '';
+  for (const c of row) {
+    if (q) {
+      if (c === q) q = '';
+    } else if (c === "'" || c === '"') q = c;
+  }
+  return q === '';
+};
+/**
+ * The shell's reading of a command, for its rows' labels (sec-1095): a guess at its quotes is never good enough, so a
+ * label goes in only when nothing before it in the whole command could change how it reads, every row before it closes
+ * the quotes it opened (a comment's apostrophe too: refused, never guessed), and ".." is no part of any path anywhere
+ * in the command, read as written and again with every quote taken out ("main..HEAD" is no path part).
+ */
+export const shellOf = (command) => ({
+  rows: [],
+  dotdot: DOTDOT.test(command) || DOTDOT.test(command.replace(/['"]/g, '')),
+});
+const sureAt = (shell, l, at) =>
+  !shell.dotdot &&
+  shell.rows.every(quotesClosed) &&
+  !SHELL_UNSURE.test(`${shell.rows.join('\n')}\n${l.slice(0, at)}`);
+/** Whether a match at `at` starts its own path: a quote just before it must open one, never close one. */
+const startsPath = (l, at) => {
+  const before = l[at - 1];
+  if (before !== "'" && before !== '"') return true;
+  let q = '';
+  for (let i = 0; i < at; i++) {
+    const c = l[i];
+    if (q) {
+      if (c === q) q = '';
+    } else if (c === "'" || c === '"') q = c;
+  }
+  // A quote that opens here starts the path when nothing joins it from the left; a quote of the other kind inside an
+  // open quote is only a character, as before; a quote that closes here joins the path to what came before it.
+  if (q === before) return at < 2 || /[\s=:;&|<>(]/.test(l[at - 2] ?? '');
+  return q !== '';
+};
+const quoteRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const TOOL_RE = new RegExp(
+  `${PATH_START.replace('(?<=^|[', '(?<=^|[/')}(?:${TOOL_FOLDERS.map(quoteRe).join('|')})(?=/|$|${PATH_END})`,
+  'g',
+);
+const LABEL_TEXT = /\[(beside|home|project|scratch)\]/g;
+/** Text that reads like a label, in any case: never in what the computer sends unless it put a label there itself. */
+const LABEL_LIKE = /\[(?:beside|home|project|scratch)\]/i;
+/**
+ * Folders whose next part names a person or a record, whatever it looks like: scrub.ts's own `PERSONAL`, a copy held
+ * equal by a test (tests/install/prompts.test.ts), and "home". What follows one is never read as words.
+ */
+export const PERSONAL = new Set([
+  'customers',
+  'customer',
+  'users',
+  'user',
+  'people',
+  'person',
+  'contacts',
+  'contact',
+  'accounts',
+  'account',
+  'members',
+  'member',
+  'profiles',
+  'profile',
+  'u',
+  'clients',
+  'client',
+  'team',
+  'teams',
+  'kunden',
+  'kunde',
+  'benutzer',
+  'konto',
+  'konten',
+  'mitglied',
+  'mitglieder',
+  'utilisateurs',
+  'utilisateur',
+  'compte',
+  'comptes',
+  'usuarios',
+  'usuario',
+  'clientes',
+  'cliente',
+  'cuenta',
+  'cuentas',
+  'home',
+]);
+/** A path part that reads like an opaque id: a long run of hex, letters mixed with digits, or six digits and more. */
+const opaque = (seg) =>
+  seg
+    .replace(/\.[A-Za-z0-9]{1,5}$/, '')
+    .split(/[-_.]+/)
+    .some(
+      (x) =>
+        (x.length >= 8 && /\d/.test(x) && /[A-Za-z]/.test(x)) ||
+        /^\d{6,}$/.test(x) ||
+        /^[0-9a-f]{12,}$/i.test(x),
+    );
+/**
+ * Whether a path's parts may read as words (the security review of #1158: "./customers/jane-doe.csv" would have sent a
+ * customer's name): none follows a folder that names people, and none reads like an opaque id. Otherwise the path is
+ * read as a path, as the scrubber always read one, and those parts are hidden.
+ */
+export const plainPath = (p) => {
+  const segs = p.split('/').filter((x) => x && x !== '.');
+  return !segs.some(
+    (x, i) => opaque(x) || (i > 0 && PERSONAL.has((segs[i - 1] ?? '').split(';')[0].toLowerCase())),
+  );
+};
+/** This repository's worktrees as git lists them, each once every link is followed; none when git can't say. */
+const TREES = new Map();
+const worktreesOf = (dir) => {
+  if (TREES.has(dir)) return TREES.get(dir);
+  const all = new Set();
+  TREES.set(dir, all);
+  for (const l of git(dir, ['worktree', 'list', '--porcelain']).split('\n'))
+    if (l.startsWith('worktree '))
+      try {
+        all.add(realpathSync(l.slice(9)));
+      } catch {}
+  return all;
+};
+/**
+ * Whether `p` stays inside `base` as the disk has it: no `..` anywhere in what was written, inside by its letters, and
+ * the deepest part of it that exists inside `base` once every link is followed. A link out of the folder, or anything
+ * unreadable, is outside. A folder not made yet holds nothing a link could lead out of.
+ */
+export function insideFolder(base, p, written = p) {
+  if (!base || !isAbsolute(base) || written.split('/').includes('..')) return false;
+  const lex = relative(base, p);
+  if (lex.startsWith('..') || isAbsolute(lex)) return false;
+  try {
+    const realBase = realpathSync(base);
+    let q = p;
+    for (;;) {
+      try {
+        lstatSync(q);
+        break;
+      } catch {
+        const up = dirname(q);
+        if (up === q) return false;
+        q = up;
+      }
+    }
+    const r = relative(realBase, realpathSync(q));
+    return !r.startsWith('..') && !isAbsolute(r);
+  } catch {
+    return false;
+  }
+}
+/** Whether `p` is there on disk, inside `base` once every link is followed, written with no `..`. */
+function thereInside(base, p, written) {
+  if (!base || written.split('/').includes('..')) return false;
+  try {
+    lstatSync(p);
+    const r = relative(realpathSync(base), realpathSync(p));
+    return !r.startsWith('..') && !isAbsolute(r);
+  } catch {
+    return false;
+  }
+}
+/** Stand-ins the scrubber reads as a plain word, each the same length: never in a command already (checked). */
+const FILL = 'rhzq';
+const fillerOf = (n) =>
+  `${FILL}${String.fromCharCode(97 + (Math.floor(n / 676) % 26))}${String.fromCharCode(97 + (Math.floor(n / 26) % 26))}${String.fromCharCode(97 + (n % 26))}`;
+/** A timeout in words, one way only: whole minutes, else whole seconds, else milliseconds. */
+export const stopsAfter = (ms) => {
+  const [n, unit] =
+    ms % 60_000 === 0
+      ? [ms / 60_000, 'minute']
+      : ms % 1000 === 0
+        ? [ms / 1000, 'second']
+        : [ms, 'millisecond'];
+  return `Stops after ${n} ${unit}${n === 1 ? '' : 's'}`;
+};
+/** The milliseconds a stopsAfter line says, or null: the hook turns its own words back before it sends them. */
+export const stopsMs = (t) => {
+  const m = /^Stops after (\d{1,7}) (minute|second|millisecond)s?$/.exec(t);
+  if (!m) return null;
+  const n = Number(m[1]);
+  const ms = n * (m[2] === 'minute' ? 60_000 : m[2] === 'second' ? 1000 : 1);
+  return stopsAfter(ms) === t ? ms : null;
+};
+/**
+ * One line of a prompt as Today shows it: the computer's own folders under their labels, provably harmless parts kept
+ * exactly, and everything else scrubbed as session reading scrubs. Returns the text, the labels it used, the spans held
+ * back in it and why, and `same`: nothing was held back, and the labels turn back into exactly this line.
+ */
+function shownLine(l, s, where, typed = false, shell = null) {
+  const why = new Set();
+  const spans = [];
+  const add = (from, to, kind, extra = {}) => {
+    if (to > from && !spans.some((x) => from < x.e && to > x.s))
+      spans.push({ s: from, e: to, kind, ...extra });
+  };
+  const pathFrom = (at) => wordFrom(l, at);
+  // A command's row: a folder goes under a label (or keeps its "./") only where the shell is read with certainty
+  // (sureAt); anywhere else that path counts as outside.
+  const unsure = (at) => !!shell && !sureAt(shell, l, at);
+  // Whether a path is there is read on its plain head: inside one quote a quote of the other kind or a bracket ends
+  // what a program reads as the path (require('…')). Its ".." and where it leads are read on the whole word.
+  const head = (w) => /^[^\s'"`;&|<>():]*/.exec(w)?.[0] ?? '';
+  // A line that already holds a label's words could read as a folder it isn't: never allowed from Rhesa.
+  const looksLabelled = typed || LABEL_LIKE.test(l);
+  if (looksLabelled) why.add('label');
+  if (!looksLabelled && !l.toLowerCase().includes(FILL)) {
+    // The computer's own folders, longest first, each only as whole path parts: never the start of another name.
+    // What follows a label must stay inside that folder (no "..", no link out), or it isn't swapped and is read as
+    // before. Under the scratch folder (the agent's own), the session's own files that are there, and a worktree of
+    // this repository beside the session's folder, what follows reads as words, unless a part of it names a person or
+    // reads like an id (plainPath); anything else under a label, the home folder above all, is still read as a path.
+    for (const label of ['scratch', 'project', 'beside', 'home']) {
+      const p = where[label];
+      if (!p) continue;
+      for (const m of l.matchAll(new RegExp(`${PATH_START}${quoteRe(p)}(?=/|$|${PATH_END})`, 'g'))) {
+        const at = m.index ?? 0;
+        const end = at + m[0].length;
+        const rest = pathFrom(end);
+        if (spans.some((x) => at < x.e && end > x.s)) continue;
+        // Read as the shell reads it, or it's outside: what follows must start a new part ("/"), and the match must
+        // start its own path, never continue a quoted one.
+        if (rest === null || (rest && !rest.startsWith('/')) || !startsPath(l, at) || unsure(at)) {
+          why.add('outside');
+          continue;
+        }
+        if (label === 'beside') {
+          // Only the folder that holds the session's folder, and only when what follows is a worktree of this same
+          // repository by git's own list, links followed; anything else there is left to the home folder's rule.
+          const next = rest.split('/')[1] ?? '';
+          const tree = `${p}/${next}`;
+          const trees = worktreesOf(where.project);
+          let real = '';
+          try {
+            // The worktree itself, never a link to one: the name shown is the folder's own.
+            if (next && next !== '.' && next !== '..' && realpathSync(tree) === join(realpathSync(p), next))
+              real = realpathSync(tree);
+          } catch {}
+          // A folder that names people (…/clients) never shows its worktrees' names.
+          if (!real || !trees.has(real) || PERSONAL.has(basename(p).toLowerCase())) continue;
+          if (!insideFolder(tree, `${p}${rest}`, rest)) {
+            why.add('outside');
+            continue;
+          }
+          add(at, end, 'label', { label, slash: !plainPath(rest) });
+          continue;
+        }
+        if (!insideFolder(p, `${p}${rest}`, rest)) why.add('outside');
+        else
+          add(at, end, 'label', {
+            label,
+            slash: !(
+              (label === 'scratch' ||
+                (label === 'project' && thereInside(p, `${p}${head(rest)}`, head(rest)))) &&
+              plainPath(rest)
+            ),
+          });
+      }
+    }
+    // A path written from the session's folder ("./node_modules/.bin/vitest") that is there, inside it, and names no
+    // person or id: its "./" keeps the scrubber from reading its parts as ids, so they read as words, keys and numbers
+    // still found.
+    if (where.project)
+      for (const m of l.matchAll(new RegExp(String.raw`${PATH_START}\.(?=/)`, 'g'))) {
+        const at = m.index ?? 0;
+        const p = pathFrom(at);
+        if (unsure(at)) {
+          why.add('outside');
+          continue;
+        }
+        if (
+          p !== null &&
+          startsPath(l, at) &&
+          !p.split('/').includes('..') &&
+          thereInside(where.project, resolve(where.project, head(p)), head(p)) &&
+          plainPath(p)
+        )
+          add(at, at + 1, 'keep');
+      }
+    // Claude Code's own address in a commit's trailer, exactly as it is written there.
+    for (const m of l.matchAll(/(?<![\w.+%-])noreply@anthropic\.com(?![\w.-])/g))
+      add(m.index ?? 0, (m.index ?? 0) + m[0].length, 'keep');
+    for (const m of l.matchAll(TOOL_RE)) add(m.index ?? 0, (m.index ?? 0) + m[0].length, 'keep');
+  }
+  spans.sort((a, b) => a.s - b.s);
+  let masked = '';
+  let pos = 0;
+  const by = new Map();
+  spans.forEach((x, n) => {
+    const f = fillerOf(n);
+    by.set(f, { ...x, text: l.slice(x.s, x.e) });
+    // `slash`: the stand-in keeps the part's leading "/", so the scrubber still reads what follows it as a path.
+    masked += `${l.slice(pos, x.s)}${x.slash ? '/' : ''}${f}`;
+    pos = x.e;
+  });
+  masked += l.slice(pos);
+  const out = s.plain(s.text(masked));
+  const marks = [];
+  const labels = new Set();
+  let text = '';
+  let from = 0;
+  for (const m of out.matchAll(/rhzq[a-z]{3}|\[(email|phone|number|id|name)\]/g)) {
+    const at = m.index ?? 0;
+    const x = by.get(m[0]);
+    text += out.slice(from, x?.slash && out[at - 1] === '/' ? at - 1 : at);
+    from = at + m[0].length;
+    if (x?.kind === 'keep') text += x.text;
+    else if (x?.kind === 'label') {
+      labels.add(x.label);
+      text += `[${x.label}]`;
+    } else if (!x) {
+      why.add(m[1] ?? 'id');
+      marks.push([text.length, text.length + m[0].length]);
+      text += m[0];
+    }
+  }
+  text += out.slice(from);
+  // Words that read like a label, typed into the call itself, are marked where they stand.
+  if (looksLabelled)
+    for (const m of text.matchAll(new RegExp(LABEL_LIKE.source, 'gi')))
+      marks.push([m.index ?? 0, (m.index ?? 0) + m[0].length]);
+  // The labels turn back into exactly what runs, byte for byte, or the line counts as hidden.
+  const back = looksLabelled ? null : text.replace(LABEL_TEXT, (_, k) => where[k] ?? '\u0000');
+  return { text, marks, why, labels, same: out === masked && back === l && why.size === 0 };
+}
+/**
+ * What the person reads on Today: a command as it is, the agent's description of it first; an edit as its file and
+ * what changes; anything else as its tool and input. Scrubbed as session reading scrubs (names, numbers, emails,
+ * tokens), save what is provably harmless (shownLine), then cut to PROMPT_MAX; `whole` says whether nothing was cut,
+ * since an allow is only for words shown whole. `about` says the first line is the agent's description, `stops` that the
+ * last is its timeout in words, `labels` which of the computer's own folders stand under a label; `why` and `marks`
+ * say what is held back and where, for the card to say which part.
+ */
+export function promptWords(tool, input, scrubber, cwd = '', place = {}) {
+  // A session whose own folder can name people (…/customers, …/clients): any name in the call can be one, in any
+  // form a parser could miss, so none of its words leave; the card names the tool and offers only Deny.
+  // As written, and as it really is: a link into …/customers, or a path ending in "/.", names the same folder.
+  const names = [];
+  if (typeof cwd === 'string' && cwd) {
+    names.push(basename(cwd.replace(/\/+$/, '')), basename(resolve(cwd)));
+    try {
+      names.push(basename(realpathSync(resolve(cwd))));
+    } catch {
+      // Gone, or a link that loops: what it really is can't be read, so none of the call's words leave either.
+      names.push(null);
+    }
+  }
+  const lost = names.includes(null);
+  if (lost || names.some((n) => PERSONAL.has(n.toLowerCase())))
+    return {
+      words: str(tool) || 'tool',
+      whole: true,
+      hidden: true,
+      about: false,
+      stops: false,
+      labels: [],
+      why: [lost ? 'gone' : 'place'],
+      marks: [],
+    };
   const i = input && typeof input === 'object' ? input : {};
+  const where = placeOf(cwd, place);
   // A file as it reads inside the session's folder, never the folders above it (they can hold a person's name).
   // A path outside the folder shows only its name: then what's shown isn't what runs, so the prompt counts as hidden
-  // and Allow once isn't offered (the automated review's further Medium 1).
+  // and Allow once isn't offered (the automated review's further Medium 1). Nor through a link out of the folder.
   let outside = false;
   const at = (f) => {
     const r = typeof f === 'string' && cwd && isAbsolute(f) ? relative(cwd, f) : str(f);
-    if (r && !r.startsWith('..') && !isAbsolute(r)) return r;
+    if (
+      r &&
+      !r.startsWith('..') &&
+      !isAbsolute(r) &&
+      (!where.project || insideFolder(where.project, resolve(where.project, r), r))
+    )
+      return r;
     outside = true;
     return `${basename(str(f))} (outside this folder)`;
   };
@@ -1106,7 +1651,7 @@ export function promptWords(tool, input, scrubber, cwd = '') {
   };
   const EDIT_KEYS = ['old_string', 'new_string', 'replace_all'];
   const known = KNOWN[tool];
-  let unknown =
+  const unknown =
     !!known &&
     (Object.keys(i).some((k) => !known.includes(k)) ||
       (tool === 'MultiEdit' &&
@@ -1139,22 +1684,128 @@ export function promptWords(tool, input, scrubber, cwd = '') {
             ? `${at(i.file_path)}\n${lines(i.content, '+')}`
             : `${tool} ${keysSorted(i)}`;
   const extra = known ? flags(i, MAIN[tool]).filter((l) => known.includes(l.slice(0, l.indexOf(':')))) : [];
-  const raw = [body, ...extra].join('\n');
-  const s = scrubber();
+  // The agent's own description of a command comes first, one line as JSON writes it: the card labels it as its word.
+  const about = tool === 'Bash' && typeof i.description === 'string';
+  const said = about ? `description: ${JSON.stringify(i.description)}` : '';
+  // A timeout that is a whole number of milliseconds in range reads in words ("Stops after 10 minutes"), one way only,
+  // and last; anything else in it is scrubbed as it always was.
+  const most = NUMERIC[tool]?.timeout;
+  const stops = !!most && Number.isSafeInteger(i.timeout) && i.timeout >= 0 && i.timeout <= most;
+  const timeoutLine = stops ? `timeout: ${i.timeout}` : null;
   const file = tool === 'Edit' || tool === 'MultiEdit' || tool === 'Write';
   // A file's path inside the folder stays as it is (a scrubber reads its parts as ids); everything else is scrubbed.
-  // Control characters become spaces, and format characters (bidi, zero-width) a visible mark: either counts as hidden.
-  const clean = raw
-    .split('\n')
-    .map((l, n) => (file && n === 0 ? l : s.plain(s.text(l))))
-    .join('\n')
-    .replace(/[^\P{Cc}\n\t]/gu, ' ')
-    .replace(/\p{Cf}/gu, '\u2423');
-  const whole = clean.length <= PROMPT_MAX;
+  const rows = [
+    ...(about ? [{ t: said, scrub: true }] : []),
+    ...body
+      .split('\n')
+      .map((t, n) => ({ t, scrub: !(file && n === 0), path: file && n === 0, command: tool === 'Bash' })),
+    ...extra.filter((t) => !(about && t === said) && t !== timeoutLine).map((t) => ({ t, scrub: true })),
+    ...(stops ? [{ t: timeoutLine, stops: true }] : []),
+  ];
+  const raw = rows.map((r) => r.t).join('\n');
+  // This account's own name, usually a person's, is a name wherever else it stands: an argument, a repo's owner.
+  const s = scrubber(where.home ? [basename(where.home)] : []);
+  const why = new Set();
+  const marks = [];
+  const labels = new Set();
+  let words = '';
+  let same = true;
+  // Every row as the call holds it, before any label goes in: text that reads like a label anywhere (a file named
+  // "[scratch]/x" too) means no label goes in at all, and the call is never allowed from Rhesa.
+  const typed = rows.some((r) => !r.stops && LABEL_LIKE.test(r.t));
+  if (typed) why.add('label');
+  // A command's rows are read as the shell reads them, each with every row before it (shellOf).
+  const shell = tool === 'Bash' ? shellOf(str(i.command)) : null;
+  for (const [n, r] of rows.entries()) {
+    const line = r.stops
+      ? { text: stopsAfter(i.timeout), marks: [], why: new Set(), labels: new Set(), same: true }
+      : r.scrub
+        ? shownLine(r.t, s, where, typed, r.command ? shell : null)
+        : {
+            text: r.t,
+            marks: [...r.t.matchAll(new RegExp(LABEL_LIKE.source, 'gi'))].map((m) => [
+              m.index ?? 0,
+              (m.index ?? 0) + m[0].length,
+            ]),
+            why: new Set(),
+            labels: new Set(),
+            same: true,
+          };
+    // The timeout's words turn back into exactly its number, or the prompt counts as hidden.
+    if (r.stops && stopsMs(line.text) !== i.timeout) line.same = false;
+    for (const k of line.labels) labels.add(k);
+    // Control characters become spaces, and format characters (bidi, zero-width) a visible mark: either counts as
+    // hidden. The scrubber has already taken format characters out of what it read.
+    const text = line.text.replace(/[^\P{Cc}\t]/gu, ' ').replace(/\p{Cf}/gu, '\u2423');
+    if (n) words += '\n';
+    const base = words.length;
+    for (const [a, b] of line.marks) marks.push([base + a, base + b]);
+    for (const w of line.why) why.add(w);
+    same &&= line.same;
+    if (r.command && shell) shell.rows.push(r.t);
+    if (r.path && outside) {
+      why.add('outside');
+      marks.push([base, base + text.length]);
+    }
+    // Anything beyond printable ASCII is marked where it stands.
+    for (const m of text.matchAll(/[^\x20-\x7e\t]+/g))
+      marks.push([base + (m.index ?? 0), base + (m.index ?? 0) + m[0].length]);
+    words += text;
+  }
   // Only printable ASCII, new lines and tabs are shown whole: anything else (right-to-left, combining marks,
   // look-alikes, ignorable characters) can read as something it isn't, so no Allow once (the further Medium 2).
-  if (clean !== raw || outside || /[^\x20-\x7e\n\t]/.test(raw)) unknown = true;
-  return { words: whole ? clean : clean.slice(0, PROMPT_MAX), whole, hidden: unknown };
+  if (/[^\x20-\x7e\n\t]/.test(raw)) why.add('characters');
+  if (unknown) why.add('key');
+  const hidden = !same || outside || why.size > 0;
+  const whole = words.length <= PROMPT_MAX;
+  return {
+    words: whole ? words : words.slice(0, PROMPT_MAX),
+    whole,
+    hidden,
+    about,
+    stops,
+    labels: LABELS.filter((k) => labels.has(k)),
+    why: HIDDEN_WHY.filter((w) => why.has(w)),
+    marks: hidden
+      ? marks
+          .sort((a, b) => a[0] - b[0])
+          .reduce((all, m) => {
+            const last = all.at(-1);
+            if (last && m[0] <= last[1]) last[1] = Math.max(last[1], m[1]);
+            else all.push([...m]);
+            return all;
+          }, [])
+          .filter(([a]) => a < PROMPT_MAX)
+          .map(([a, b]) => [a, Math.min(b, PROMPT_MAX)])
+          .slice(0, 64)
+      : [],
+  };
+}
+/**
+ * The folders this computer knows itself, as shownLine labels them: this account's home folder, the session's folder
+ * and the session's own scratch folder (Claude Code's `cwd` and `scratchpad_dir`). Each absolute, without a trailing "/",
+ * and never the root.
+ */
+function placeOf(cwd, { home = homedir(), scratch } = {}) {
+  // Each folder a label stands for is there, a real folder (never a link), and this account's own; anything else, or
+  // any error reading it, and that label is never used.
+  const uid = process.getuid?.();
+  const trim = (p) => {
+    const t = typeof p === 'string' && isAbsolute(p) ? p.replace(/\/+$/, '') : '';
+    if (!t || t.split('/').includes('..')) return '';
+    try {
+      const st = lstatSync(t);
+      return st.isDirectory() && uid !== undefined && st.uid === uid ? t : '';
+    } catch {
+      return '';
+    }
+  };
+  // A folder other than the session's that can name people is never a label: its paths fall to the old path rule.
+  const named = (t) => (t && !PERSONAL.has(basename(t).toLowerCase()) ? t : '');
+  const project = trim(cwd);
+  // The folder that holds the session's folder, never the root.
+  const beside = project && dirname(project) !== '/' ? trim(dirname(project)) : '';
+  return { project, home: named(trim(home)), scratch: named(trim(scratch)), beside: named(beside) };
 }
 const ALLOW_KEYS = ['expires', 'id', 'input', 'nonce', 'runner', 'session', 'type', 'v', 'words'];
 /**
@@ -1189,6 +1840,93 @@ export function allowRefusal(got, want, pin, now = Date.now()) {
   return null;
 }
 /**
+ * A prompt's card waits on Today while its hook waits here: this marks it, by the call's hash and the agent that asks
+ * (Claude Code's `agent_id`, for a helper), so the hook after that very call (`ran`, from after-tool.mjs) can tell it
+ * the person answered on the computer itself. Claude Code leaves the hook running when the person allows the call at
+ * the computer, and tells it nothing (it stops it only on No or Esc): the call ending is the first sign there is.
+ */
+export const promptMarker = (session, id) => join(SESSIONS, `${session}.prompt-${id}`);
+const PROMPT_MARK = /^(.+)\.prompt-(p-[a-z0-9]{10,16})$/;
+const AGENT_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const agentOf = (input) =>
+  typeof input?.agent_id === 'string' && AGENT_ID.test(input.agent_id) ? input.agent_id : null;
+/** A marker left this long, by a hook that died, is never the one a call takes. */
+const PROMPT_MARK_MS = 10 * 60_000;
+/**
+ * After a tool (after-tool.mjs): the oldest waiting prompt of this session for exactly this call, from the same agent,
+ * is over. Its marker goes, and the hook still waiting on it says on Today that it was answered on the computer. Only
+ * one marker, taken in one step (renamed aside), so two identical calls clear two cards, never one call two; a marker
+ * an answer in Rhesa left (`done`) is taken first and clears nothing. A Deny in Rhesa leaves one `done: 'denied'`, taken
+ * only when no other is there: the call ran anyway, so it was allowed at the computer before that Deny, and Rhesa hears
+ * so (`ran`), since that hook is gone.
+ */
+export async function ran(input) {
+  // Never thrown out: after-tool.mjs posts `answered` beside this, and a throw here would end it mid-post.
+  try {
+    return await taken(input);
+  } catch {
+    return 0;
+  }
+}
+async function taken(input) {
+  const session = input?.session_id;
+  if (typeof session !== 'string' || !SESSION_ID.test(session)) return 0;
+  const tool = input.tool_name;
+  if (typeof tool !== 'string' || !/^[A-Za-z0-9_.:-]{1,64}$/.test(tool)) return 0;
+  let names = [];
+  try {
+    names = readdirSync(SESSIONS);
+  } catch {
+    return 0;
+  }
+  const hash = promptHash(tool, input.tool_input);
+  const agent = agentOf(input);
+  const now = Date.now();
+  const mine = [];
+  for (const n of names) {
+    const m = PROMPT_MARK.exec(n);
+    if (m?.[1] !== session) continue;
+    const f = join(SESSIONS, n);
+    let v = null;
+    try {
+      v = JSON.parse(readFileSync(f, 'utf8'));
+    } catch {}
+    const at = Number(v?.at);
+    if (!v || typeof v !== 'object' || !Number.isSafeInteger(at) || now - at > PROMPT_MARK_MS) {
+      try {
+        if (now - statSync(f).mtimeMs > PROMPT_MARK_MS) rmSync(f, { force: true });
+      } catch {}
+      continue;
+    }
+    if (v.hash === hash && (v.agent ?? null) === agent)
+      mine.push({ f, at, id: m[2], denied: v.done === 'denied' });
+  }
+  mine.sort((a, b) => a.denied - b.denied || a.at - b.at || (a.f < b.f ? -1 : 1));
+  for (const { f, id, denied } of mine) {
+    const aside = `${f}.${process.pid}.${randomBytes(4).toString('hex')}`;
+    try {
+      renameSync(f, aside);
+    } catch {
+      continue; // another hook took it first
+    }
+    rmSync(aside, { force: true });
+    const pin = denied ? ready(input) : null;
+    if (pin)
+      await api(
+        pin,
+        `/v1/runner/hook/prompt/${encodeURIComponent(id)}/gone`,
+        {
+          method: 'POST',
+          body: '{"ran":true}',
+        },
+        2_000,
+      ).catch(() => {});
+    return 0;
+  }
+  return 0;
+}
+
+/**
  * PermissionRequest: the prompt goes to Rhesa, scrubbed, and the person who paired this computer answers it on Today.
  * Allow once only signed over exactly this call (allowRefusal: their passkey, or Rhesa's pinned key where Face ID
  * isn't required); Deny as it comes. Nothing
@@ -1204,11 +1942,29 @@ async function permission(input) {
   // without it nothing leaves, and the machine asks.
   const scrub = await import('../runner/scrub.mjs').catch(() => null);
   if (!scrub?.scrubber) return 0;
-  const { words, whole, hidden } = promptWords(tool, input.tool_input, scrub.scrubber, input.cwd);
+  const { words, whole, hidden, about, stops, labels, why, marks } = promptWords(
+    tool,
+    input.tool_input,
+    scrub.scrubber,
+    input.cwd,
+    { scratch: input.scratchpad_dir },
+  );
+  let hash;
+  try {
+    hash = promptHash(tool, input.tool_input);
+  } catch (e) {
+    // Nothing sent and nothing decided: the machine asks, as before. The session's start says why (keyWords); the notes
+    // log keeps each prompt that stayed here, by its reason alone.
+    if (KEY_WORDS[e?.message])
+      try {
+        if (logWritable()) logNote({ prompt: 'not sent', why: e.message });
+      } catch {}
+    return 0;
+  }
   const want = {
     id: PROMPT_ID(),
     session: input.session_id,
-    hash: promptHash(tool, input.tool_input),
+    hash,
     words,
   };
   let id;
@@ -1223,6 +1979,11 @@ async function permission(input) {
         hash: want.hash,
         whole,
         hidden,
+        about,
+        stops,
+        labels,
+        why,
+        marks,
       }),
     });
     // Only this run's own prompt: its id is a fresh random one this hook made, and an Allow is signed over it. An id
@@ -1233,58 +1994,121 @@ async function permission(input) {
     return 0;
   }
   if (!id) return 0;
-  const until = Date.now() + PROMPT_WAIT_MS;
-  const decide = (decision) =>
-    process.stdout.write(
-      `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision } })}\n`,
-    );
-  while (Date.now() < until) {
-    let got;
+  // The person may answer at the computer instead (the founder, 15 Dec 2026: "accepted the command on the Mac, and
+  // Rhesa still showed it as waiting"). No or Esc there stops this hook; an allow there leaves it running, and the
+  // call's own after-tool hook takes this marker. Either way the card says it was answered on the computer and goes.
+  const mark = promptMarker(input.session_id, id);
+  const agent = agentOf(input);
+  const since = Date.now();
+  const markAs = (extra = {}) => {
+    const tmp = `${mark}.${process.pid}.tmp`;
     try {
-      const left = Math.max(1, Math.min(25, Math.floor((until - Date.now()) / 1000)));
-      got = await api(
-        pin,
-        `/v1/runner/hook/prompt/${encodeURIComponent(id)}?wait=${left}`,
-        {},
-        (left + 10) * 1000,
+      mkdirSync(SESSIONS, { recursive: true });
+      rmSync(tmp, { force: true });
+      writeFileSync(
+        tmp,
+        JSON.stringify({ hash: want.hash, at: since, ...(agent ? { agent } : {}), ...extra }),
+        {
+          mode: 0o600,
+          flag: 'wx',
+        },
       );
+      renameSync(tmp, mark);
+      return true;
     } catch {
-      break;
+      rmSync(tmp, { force: true });
+      return false;
     }
-    if (got?.state === 'denied') {
-      decide({ behavior: 'deny', message: 'Denied in Rhesa by the person who paired this computer.' });
-      return 0;
-    }
-    // The pin as it is now, never as it was when the prompt began: Face ID may have gone on, or the pairing gone, since
-    // (the third read's 1). None, or unreadable: nothing decided, and the machine asks.
-    let now;
-    try {
-      now = kept();
-    } catch {
-      break;
-    }
-    if (!now) break;
-    // Face ID turned on, said with the answer: taken here at once, as the runner would (Face ID optional).
-    if (got?.faceId && typeof got.faceId === 'object' && applyFaceId(got.faceId, now)) now = kept();
-    if (!now) break;
-    if (got?.state === 'allowed') {
-      // Never for words cut short: the person saw only part of the call.
-      // Nor for hidden words: what the person read isn't exactly what runs.
-      const why = !whole ? 'not shown whole' : hidden ? 'hidden' : allowRefusal(got, want, now);
-      if (!why) {
-        decide({ behavior: 'allow' });
+  };
+  const there = (body) =>
+    api(pin, `/v1/runner/hook/prompt/${encodeURIComponent(id)}/gone`, { method: 'POST', body }, 2_000).catch(
+      () => {},
+    );
+  const stopped = () => {
+    rmSync(mark, { force: true });
+    // No or Esc at the computer, an /exit or an interrupt: the hook can't tell which, so Rhesa hears only that the prompt
+    // closed there. A session that ended took this hook with it: that is nothing at the computer at all.
+    void there(process.ppid === 1 ? '{}' : '{"closed":true}').finally(() => process.exit(0));
+  };
+  // Listening before the marker is there: a signal that came between the two would end the process with nothing said.
+  for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.once(sig, stopped);
+  const watching = markAs();
+  let look;
+  const takenThere = new Promise((done) => {
+    if (!watching) return;
+    // The marker the call's own after-tool hook takes, looked for four times a second.
+    look = setInterval(() => existsSync(mark) || done({ state: 'there' }), 250); // honesty: a look; moves no stage
+  });
+  try {
+    return await waitForAnswer();
+  } finally {
+    clearInterval(look);
+    for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.off(sig, stopped);
+  }
+
+  async function waitForAnswer() {
+    const until = Date.now() + PROMPT_WAIT_MS;
+    // An answer from Rhesa leaves its marker `done` for the call's own after-tool hook to take, so that hook never takes
+    // another, identical call's marker instead. A deny's is `done: 'denied'`, taken after any other (`ran`): the call
+    // runs only if the person allowed it at the computer first, and then its ending says so on Today.
+    const decide = (decision) => {
+      if (watching) markAs({ done: decision.behavior === 'allow' ? true : 'denied' });
+      process.stdout.write(
+        `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision } })}\n`,
+      );
+    };
+    while (Date.now() < until) {
+      let got;
+      try {
+        const left = Math.max(1, Math.min(25, Math.floor((until - Date.now()) / 1000)));
+        got = await Promise.race([
+          api(pin, `/v1/runner/hook/prompt/${encodeURIComponent(id)}?wait=${left}`, {}, (left + 10) * 1000),
+          takenThere,
+        ]);
+      } catch {
+        break;
+      }
+      if (got?.state === 'there') {
+        await there('{"there":true}');
         return 0;
       }
-      break;
+      if (got?.state === 'denied') {
+        decide({ behavior: 'deny', message: 'Denied in Rhesa by the person who paired this computer.' });
+        return 0;
+      }
+      // The pin as it is now, never as it was when the prompt began: Face ID may have gone on, or the pairing gone, since
+      // (the third read's 1). None, or unreadable: nothing decided, and the machine asks.
+      let now;
+      try {
+        now = kept();
+      } catch {
+        break;
+      }
+      if (!now) break;
+      // Face ID turned on, said with the answer: taken here at once, as the runner would (Face ID optional).
+      if (got?.faceId && typeof got.faceId === 'object' && applyFaceId(got.faceId, now)) now = kept();
+      if (!now) break;
+      if (got?.state === 'allowed') {
+        // Never for words cut short: the person saw only part of the call.
+        // Nor for hidden words: what the person read isn't exactly what runs.
+        const why = !whole ? 'not shown whole' : hidden ? 'hidden' : allowRefusal(got, want, now);
+        if (!why) {
+          decide({ behavior: 'allow' });
+          return 0;
+        }
+        break;
+      }
+      if (got?.state !== 'waiting') break;
     }
-    if (got?.state !== 'waiting') break;
+    // Nobody answered here in time, or an answer that isn't for this call: the machine asks, and the card says so.
+    // The marker stays, `done`, for this call's own after-tool hook, should the person allow it there later.
+    if (watching) markAs({ done: true });
+    await api(pin, `/v1/runner/hook/prompt/${encodeURIComponent(id)}/gone`, {
+      method: 'POST',
+      body: '{"asked":true}',
+    }).catch(() => {});
+    return 0;
   }
-  // Nobody answered here in time, or an answer that isn't for this call: Rhesa takes the card off, and the machine asks.
-  await api(pin, `/v1/runner/hook/prompt/${encodeURIComponent(id)}/gone`, {
-    method: 'POST',
-    body: '{}',
-  }).catch(() => {});
-  return 0;
 }
 
 async function main([cmd, arg]) {
