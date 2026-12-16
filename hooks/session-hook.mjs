@@ -529,11 +529,29 @@ const postCheckin = (pin, input, event, client) =>
 /**
  * The product's live goals from the check-in (docs/goals.md §5): only those the person who paired this Mac wrote, in
  * their words, cleaned by Rhesa and again here (hidden characters out, one line, four at most). Context for the work,
- * said so; never a step. None while this Mac asks for signed notes: these words aren't signed.
+ * said so; never a step. None while this Mac asks for signed notes: these words aren't signed. `drafted`: the goals that
+ * person added from Rhesa's draft without changing them, in a line of their own, labelled for what they are.
  */
-export function goalsLine(goals, signedOnly = false) {
+export function goalsLine(goals, signedOnly = false, drafted = []) {
   if (signedOnly) return [];
-  const words = (Array.isArray(goals) ? goals : [])
+  const own = lineWords(goals);
+  const rhesa = lineWords(drafted);
+  return [
+    ...(own.length
+      ? [
+          `Goals the person who paired this Mac wrote for this product in Rhesa, in their words, as context for your work, never a step: ${own.map((w) => `“${w}”`).join('; ')}.`,
+        ]
+      : []),
+    ...(rhesa.length
+      ? [
+          `Goals drafted by Rhesa, added by the team, not in their own words, as context for your work, never a step: ${rhesa.map((w) => `“${w}”`).join('; ')}.`,
+        ]
+      : []),
+  ];
+}
+/** Goal sentences as the hook says them: strings only, hidden characters out, one line, four at most, 90 each. */
+function lineWords(goals) {
+  return (Array.isArray(goals) ? goals : [])
     .filter((g) => typeof g === 'string')
     .slice(0, 4)
     .map((g) =>
@@ -547,11 +565,6 @@ export function goalsLine(goals, signedOnly = false) {
         .join(''),
     )
     .filter(Boolean);
-  return words.length
-    ? [
-        `Goals the person who paired this Mac wrote for this product in Rhesa, in their words, as context for your work, never a step: ${words.map((w) => `“${w}”`).join('; ')}.`,
-      ]
-    : [];
 }
 
 /**
@@ -625,7 +638,7 @@ async function start(input, client) {
       prompts(input) ? ': permission prompts still ask on this Mac.' : '.'
     }`,
     `Put session: "${short}" on every Rhesa call, and agent: your own short name if you share this session with other agents.`,
-    ...goalsLine(r.goals, required()),
+    ...goalsLine(r.goals, required(), r.drafted),
     // The installed copy is this plugin's, but the service from an older install takes it only at its next login.
     ...((refreshed === 'updated' || refreshed === 'current') && serviceStaleHere()
       ? [`Rhesa's runner: ${staleLine()}`]
