@@ -40,7 +40,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir, hostname } from 'node:os';
+import { homedir, hostname, userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -1619,28 +1619,96 @@ export function promptWords(tool, input, scrubber, cwd = '', place = {}) {
       marks: [],
     };
   const i = input && typeof input === 'object' ? input : {};
-  const where = placeOf(cwd, place);
+  // Home both as $HOME gives it and as the account's own record does (a repo's settings can point HOME elsewhere for
+  // the hook): each with its links followed and its stat, or null when it can't be read.
+  const homes = [
+    place?.home ?? homedir(),
+    (() => {
+      try {
+        return place?.account ?? userInfo().homedir;
+      } catch {
+        return null;
+      }
+    })(),
+  ].map((h) => {
+    try {
+      const real = realpathSync(resolve(h));
+      return { h, real, st: statSync(real) };
+    } catch {
+      return null;
+    }
+  });
+  const [envHome, ownHome] = homes;
+  // The [home] label is the account's own home, and only when $HOME is that same folder.
+  const sameHome =
+    !!envHome && !!ownHome && envHome.st.dev === ownHome.st.dev && envHome.st.ino === ownHome.st.ino;
+  const where = placeOf(cwd, { scratch: place?.scratch, home: sameHome ? ownHome.h : '' });
+  /** Whether this disk entry is one of the homes. */
+  const isHome = (x) => homes.some((m) => m && m.st.dev === x.dev && m.st.ino === x.ino);
   // A file as it reads inside the session's folder, never the folders above it (they can hold a person's name).
   // A path outside the folder shows only its name: then what's shown isn't what runs, so the prompt counts as hidden
   // and Allow once isn't offered (the automated review's further Medium 1). Nor through a link out of the folder.
   // Checked against the session's real folder, whether or not it has a label (a folder reached through a link has
   // none); with no absolute folder to check against, the file is outside.
   let outside = false;
-  // A session in "/", the home folder or a folder above it holds the account's own files (.ssh, …): every file there
-  // is outside. The home folder as the labels read it (placeOf). Compared by the disk's own identity (dev and inode),
-  // never by spelling: a case-insensitive disk or another alias names the same folder differently. Any error: broad.
+  // A session in "/", either home or a folder above one holds the account's own files (.ssh, …): every file there
+  // is outside. Compared by the disk's own identity (dev and inode), never by spelling: a case-insensitive disk or
+  // another alias names the same folder differently. A home reached under the session's folder by the same tail counts
+  // too, so a volume's root by another path (/System/Volumes/Data holds the same Users/<name>) is as broad as "/".
+  // Any error, or a home that can't be read: broad.
   const broad = (() => {
     try {
-      const c = statSync(resolve(cwd));
-      for (let d = realpathSync(resolve(place?.home ?? homedir())); ; d = dirname(d)) {
-        const x = statSync(d);
-        if (x.dev === c.dev && x.ino === c.ino) return true;
-        if (d === dirname(d)) return false;
+      const top = resolve(cwd);
+      const c = statSync(top);
+      // A home that can't be read is null, and taking it apart throws: broad, by the catch below.
+      for (const { real: h, st: hs } of homes) {
+        for (let d = h; ; d = dirname(d)) {
+          const x = statSync(d);
+          if (x.dev === c.dev && x.ino === c.ino) return true;
+          let y = null;
+          try {
+            y = statSync(join(top, relative(d, h)));
+          } catch (err) {
+            if (err?.code !== 'ENOENT' && err?.code !== 'ENOTDIR') return true;
+          }
+          if (y && y.dev === hs.dev && y.ino === hs.ino) return true;
+          if (d === dirname(d)) break;
+        }
       }
+      return false;
     } catch {
       return true;
     }
   })();
+  // A file that is in either home is outside, however deep an alias puts it (a bind mount, a firmlink: neither is a
+  // link the folder check sees). Read where it really is: from its nearest existing folder (one not there yet walks up
+  // to it; any error but a part not there, such as a folder it can't read, means outside), that folder's real path
+  // and each folder above it up to the session's real folder, compared with both homes.
+  const throughHome = (p, top) => {
+    try {
+      let q = p;
+      let real = null;
+      for (;;) {
+        try {
+          statSync(q);
+          real = realpathSync(q);
+          break;
+        } catch (err) {
+          if (err?.code !== 'ENOENT' && err?.code !== 'ENOTDIR') return true;
+        }
+        if (q === top || q === dirname(q)) break;
+        q = dirname(q);
+      }
+      // A real path that isn't under the session's real folder is already outside (insideFolder): this stops at "/".
+      const realTop = realpathSync(top);
+      for (let d = real ?? realTop; ; d = dirname(d)) {
+        if (isHome(statSync(d))) return true;
+        if (d === realTop || d === dirname(d)) return false;
+      }
+    } catch {
+      return true;
+    }
+  };
   const at = (f) => {
     const r = typeof f === 'string' && cwd && isAbsolute(f) ? relative(cwd, f) : str(f);
     if (
@@ -1650,7 +1718,8 @@ export function promptWords(tool, input, scrubber, cwd = '', place = {}) {
       !isAbsolute(r) &&
       typeof cwd === 'string' &&
       isAbsolute(cwd) &&
-      insideFolder(resolve(cwd), resolve(cwd, r), r)
+      insideFolder(resolve(cwd), resolve(cwd, r), r) &&
+      !throughHome(resolve(cwd, r), resolve(cwd))
     )
       return r;
     outside = true;
@@ -1722,15 +1791,23 @@ export function promptWords(tool, input, scrubber, cwd = '', place = {}) {
   // A file's path inside the folder stays as it is (a scrubber reads its parts as ids); everything else is scrubbed.
   const rows = [
     ...(about ? [{ t: said, scrub: true }] : []),
-    ...body
-      .split('\n')
-      .map((t, n) => ({ t, scrub: !(file && n === 0), path: file && n === 0, command: tool === 'Bash' })),
+    ...body.split('\n').map((t, n) => ({
+      t,
+      // A file's path inside the folder shows exactly, so the person sees which file is allowed; one outside it (its
+      // name only, held anyway) is scrubbed like any other words, so a name in it never leaves.
+      scrub: !(file && n === 0) || outside,
+      path: file && n === 0,
+      command: tool === 'Bash',
+    })),
     ...extra.filter((t) => !(about && t === said) && t !== timeoutLine).map((t) => ({ t, scrub: true })),
     ...(stops ? [{ t: timeoutLine, stops: true }] : []),
   ];
   const raw = rows.map((r) => r.t).join('\n');
   // This account's own name, usually a person's, is a name wherever else it stands: an argument, a repo's owner.
-  const s = scrubber(where.home ? [basename(where.home)] : []);
+  // Both homes' names, as written and as they really are, labelled or not: a person's name wherever else it stands.
+  const s = scrubber([
+    ...new Set(homes.flatMap((m) => (m ? [basename(m.h), basename(m.real)] : [])).filter(Boolean)),
+  ]);
   const why = new Set();
   const marks = [];
   const labels = new Set();
@@ -1759,6 +1836,8 @@ export function promptWords(tool, input, scrubber, cwd = '', place = {}) {
           };
     // The timeout's words turn back into exactly its number, or the prompt counts as hidden.
     if (r.stops && stopsMs(line.text) !== i.timeout) line.same = false;
+    // An outside path row keeps only its scrubbed words: it is held whole as outside (below), and nothing more.
+    if (r.path && outside) Object.assign(line, { why: new Set(), labels: new Set(), marks: [], same: true });
     for (const k of line.labels) labels.add(k);
     // Control characters become spaces, and format characters (bidi, zero-width) a visible mark: either counts as
     // hidden. The scrubber has already taken format characters out of what it read.
