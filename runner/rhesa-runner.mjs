@@ -180,11 +180,12 @@ const bwrapOf = () => (TESTING && process.env.RHESA_BWRAP) || 'bwrap';
 const codexPlatform = () => (TESTING && process.env.RHESA_PLATFORM) || process.platform;
 /**
  * Whether a Mac is offered Codex (#1230's third read, 38): not until the run's exact `codex exec` has really been run
- * once under its profile and passed (exec-proof.md). Flipped in this one line after that proof; a test's own runner may
- * say it was, to test that path.
+ * once under its profile and passed (exec-proof.md). It passed on 20 Dec 2026 (docs/runner.md); a test's own runner may
+ * say either way, to test both paths.
  */
-export const MAC_CODEX_PROVEN = false;
-const macProven = () => MAC_CODEX_PROVEN || (TESTING && process.env.RHESA_MAC_PROVEN === '1');
+export const MAC_CODEX_PROVEN = true;
+const macProven = () =>
+  TESTING && process.env.RHESA_MAC_PROVEN ? process.env.RHESA_MAC_PROVEN === '1' : MAC_CODEX_PROVEN;
 /** netcat, for the wall's network try on a Mac (a listener on 127.0.0.1 only: nothing leaves the computer). */
 const NC = (TESTING && process.env.RHESA_NC) || '/usr/bin/nc';
 /** The look for jobs that says it runs Codex jobs and checks their sentence (`does`): 9 (docs/runs.md). */
@@ -3400,6 +3401,86 @@ const codexHomeOk = (repo = null, h = codexHome()) => {
  */
 const CODEX_WRITES = ['sessions', 'log', 'history.jsonl', 'auth.json'];
 const CODEX_STATE = /^[^/]+\.(?:sqlite|sqlite3|db)(?:-wal|-shm|-journal)?$/;
+/**
+ * What Codex's own process makes in its folder on a run besides those, as 0.177.4's source has it (#1230, 76), and only
+ * that: nothing else there, and none of these made a link, hard or symbolic, at any depth, is Codex's own.
+ * - Its threads' writer locks (rollout/src/writer_lock.rs): in `thread-writer-locks`, `.coordination.lock` and
+ *   `<thread id>.lock`, empty files it only locks and takes away, never reads.
+ * - Its helpers for a run (arg0/src/lib.rs): in `tmp/arg0-macos` or `tmp/arg0-linux`, one `codex-arg0<6>` folder per
+ *   process holding an empty `.lock` and links named `apply_patch`, `applypatch` (and on Linux `codex-linux-sandbox`)
+ *   to the Codex binary that made it (codexBinaries). That folder is first on its own process's PATH only; stale ones
+ *   are taken away. The old `tmp/arg0` is never written.
+ * - The sign-in's write lock (`auth.lock`) and its databases' upkeep lock (`.sqlite-maintenance.lock`): empty files
+ *   only locked. Its install's id (`installation_id`): made once, read only as an id.
+ * Each is left out of the sum; anything else in those folders is summed as any setting is.
+ */
+const CODEX_OWN_FILES = ['auth.lock', '.sqlite-maintenance.lock', 'installation_id'];
+const CODEX_HELPERS = {
+  'arg0-macos': ['apply_patch', 'applypatch'],
+  'arg0-linux': ['apply_patch', 'applypatch', 'codex-linux-sandbox'],
+};
+const CODEX_THREAD_LOCK =
+  /^(?:\.coordination|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.lock$/;
+const CODEX_HELPERS_DIR = /^codex-arg0[A-Za-z0-9]{6}$/;
+/**
+ * Where the Codex binaries are that 0.177.4 links its helpers to (its own executable), as real paths: the package of the
+ * `codex` this runner starts, as PATH finds it (npm's shim `bin/codex.js` runs the binary its package holds), and the
+ * releases Codex's desktop app keeps in its folder's `packages` (summed as its settings).
+ */
+export const codexBinaries = (home, codex = CODEX, path = process.env.PATH) => {
+  const at = [realish(join(home, 'packages'))];
+  const found = isAbsolute(codex)
+    ? codex
+    : absolutePath(path)
+        .split(':')
+        .map((d) => join(d, codex))
+        .find(isFile);
+  if (found) {
+    const real = realish(found);
+    at.push(real.endsWith(`${sep}bin${sep}codex.js`) ? dirname(dirname(real)) : real);
+  }
+  return at;
+};
+/**
+ * Whether a path in Codex's folder (`rel`, as `st` found it) is what Codex's own process makes there (CODEX_OWN_FILES,
+ * CODEX_HELPERS, CODEX_THREAD_LOCK): `leaf` left out, `dir` a folder of Codex's own whose entries are each looked at,
+ * or null, summed. A plain file only with no other name (a hard link is no lock), a link only as a helper to Codex.
+ */
+const codexMade = (rel, f, st, bins) => {
+  const at = rel.split('/');
+  const plain = st.isFile() && st.nlink === 1;
+  const empty = plain && st.size === 0;
+  const dir = st.isDirectory();
+  if (at.length === 1)
+    return CODEX_OWN_FILES.includes(rel) && (rel === 'installation_id' ? plain : empty)
+      ? 'leaf'
+      : (rel === 'thread-writer-locks' || rel === 'tmp') && dir
+        ? 'dir'
+        : null;
+  if (at[0] === 'thread-writer-locks')
+    return at.length === 2 && empty && CODEX_THREAD_LOCK.test(at[1]) ? 'leaf' : null;
+  if (at[0] !== 'tmp' || !CODEX_HELPERS[at[1]]) return null;
+  if (at.length === 2) return dir ? 'dir' : null;
+  if (!CODEX_HELPERS_DIR.test(at[2])) return null;
+  if (at.length === 3) return dir ? 'dir' : null;
+  if (at.length !== 4) return null;
+  if (at[3] === '.lock') return empty ? 'leaf' : null;
+  if (!CODEX_HELPERS[at[1]].includes(at[3]) || !st.isSymbolicLink()) return null;
+  // No chain: the link's own target is a binary's real path, with no link on the way to it.
+  const to = readlinkSync(f);
+  return isAbsolute(to) &&
+    realish(to) === to &&
+    basename(to) === 'codex' &&
+    isFile(to) &&
+    bins.some((b) => to === b || to.startsWith(`${b}${sep}`))
+    ? 'leaf'
+    : null;
+};
+/**
+ * Codex's cache of its models, which its own process rewrites on a run: it holds each model's instructions, so it isn't
+ * summed but put back from the run's copy after every run (codexCacheBack).
+ */
+const CODEX_CACHE = 'models_cache.json';
 /** Whether a top-level name in Codex's folder is one a run may write (CODEX_WRITES, CODEX_STATE). */
 const codexWrites = (name) => CODEX_WRITES.includes(name) || CODEX_STATE.test(name);
 /** Codex's folder's top-level names a run may not write: its settings, as Codex loads them. */
@@ -3412,25 +3493,135 @@ const codexSettingsIn = (home) => {
     return [];
   }
 };
-/** Codex's own settings (everything in its folder a run may not write), as one sum. */
+/**
+ * The most entries of Codex's folder its settings sum walks (the lead's ruling, 20 Dec 2026: a Mac's held 9,048 then);
+ * past it every compare is a change (codexSettingsSum), said as `codex settings too many to check`.
+ */
+const CODEX_SUM_MAX = 100_000;
+/**
+ * The most levels of Codex's folder its settings sum goes down, its top names the first (the lead's ruling, 20 Dec 2026:
+ * a Mac's went 13 deep under `plugins`); anything deeper is past the cap as CODEX_SUM_MAX is.
+ */
+const CODEX_SUM_DEPTH = 32;
+const CODEX_OVER = 'over:';
+/** Whether a settings sum went past CODEX_SUM_MAX: no sum, never the same as any. */
+const codexOver = (sum) => String(sum).startsWith(CODEX_OVER);
+/**
+ * Codex's own settings (everything in its folder a run may not write), as one sum: never what Codex's own process makes
+ * there (codexMade), nor its models cache (CODEX_CACHE). A helpers folder (`tmp/arg0-<os>/codex-arg0<6>`) holding
+ * anything codexMade doesn't know is summed on its own, after the rest (`<sum>|<path>=<sum>|…`), so one that Codex takes
+ * away is no change (codexSettingsSame). Past CODEX_SUM_MAX entries or CODEX_SUM_DEPTH levels it is no sum at all
+ * (`over:` and a fresh random part): equal to none, itself included, so neither a flood of files Codex's own would
+ * make nor a folder deep enough can hide anything from it.
+ */
 export function codexSettingsSum(home = codexHome()) {
-  const h = createHash('sha256');
+  const main = createHash('sha256');
+  const folders = [];
+  const bins = codexBinaries(home);
+  const max = (TESTING && Number(process.env.RHESA_CODEX_SUM_MAX)) || CODEX_SUM_MAX;
   let n = 0;
-  const add = (f, depth = 0) => {
-    if (++n > 20_000) return;
+  let over = false;
+  const add = (f, rel, sink, depth = 0) => {
+    if (rel === CODEX_CACHE) return;
+    if (++n > max) {
+      over = true;
+      return;
+    }
+    // What this path adds goes to its sink: the whole sum, or the helpers folder it is in.
+    const h = {
+      update(x) {
+        sink.used = true;
+        sink.h.update(x);
+        return h;
+      },
+    };
+    // Where Codex's own process takes its locks and helpers away while this looks, one gone is no change.
+    const churn = (err) => err?.code === 'ENOENT' && /^(?:thread-writer-locks|tmp)\//.test(rel);
     let st;
     try {
       st = lstatSync(f);
-    } catch {
-      h.update(`${f}\0-\0`);
+    } catch (err) {
+      if (!churn(err)) h.update(`${f}\0-\0`);
       return;
     }
-    h.update(`${f}\0${st.isSymbolicLink() ? `l:${readlinkSync(f)}` : st.isDirectory() ? 'd' : 'f'}\0`);
-    if (st.isFile()) h.update(readFileSync(f)).update('\0');
-    if (st.isDirectory() && depth < 8) for (const c of readdirSync(f).sort()) add(join(f, c), depth + 1);
+    const made = codexMade(rel, f, st, bins);
+    if (made === 'leaf') return;
+    if (made !== 'dir') {
+      h.update(`${f}\0${st.isSymbolicLink() ? `l:${readlinkSync(f)}` : st.isDirectory() ? 'd' : 'f'}\0`);
+      if (st.isFile()) h.update(readFileSync(f)).update('\0');
+    }
+    if (!st.isDirectory()) return;
+    let kids;
+    try {
+      kids = readdirSync(f).sort();
+    } catch (err) {
+      if (!churn(err)) h.update(`${f}\0-\0`);
+      return;
+    }
+    // Nothing deeper than CODEX_SUM_DEPTH levels is left unsummed: a folder there with anything in it is past the cap.
+    if (kids.length && depth + 1 >= CODEX_SUM_DEPTH) {
+      over = true;
+      return;
+    }
+    const folder =
+      made === 'dir' && rel.split('/').length === 3 ? { h: createHash('sha256'), used: false } : null;
+    for (const c of kids) add(join(f, c), `${rel}/${c}`, folder ?? sink, depth + 1);
+    if (folder?.used) folders.push(`${rel}=${folder.h.digest('hex')}`);
   };
-  for (const k of codexSettingsIn(home)) add(join(home, k));
-  return h.digest('hex');
+  const top = { h: main, used: false };
+  for (const k of codexSettingsIn(home)) add(join(home, k), k, top);
+  if (over) return `${CODEX_OVER}${randomBytes(16).toString('hex')}`;
+  return [main.digest('hex'), ...folders.sort()].join('|');
+}
+/**
+ * Whether Codex's settings are as they were (codexSettingsSum, before and after): the rest the same, and every helpers
+ * folder summed on its own after was there, the same, before. One that was there and is gone is no change: Codex takes
+ * stale ones away, and taking one away runs nothing.
+ */
+export const codexSettingsSame = (before, after) => {
+  if (codexOver(before) || codexOver(after)) return false;
+  const [was, ...had] = String(before).split('|');
+  const [now, ...has] = String(after).split('|');
+  return was === now && has.every((x) => had.includes(x));
+};
+/**
+ * Codex's models cache after a run (CODEX_CACHE), as it was in the run's copy of Codex's settings (`snap`): what the run
+ * left there is taken away (anything but a file or a link set aside at `aside`) and the copy's put back. With no copy
+ * (none was made, or the cache wasn't there), what the run left is taken away, for Codex to fetch again. Null when it
+ * was as it was, `put back` when it is now, `changed` when it couldn't be, or couldn't be read: only a path that isn't
+ * there is missing.
+ */
+export function codexCacheBack(snap, aside, home = codexHome()) {
+  const kind = (f) => {
+    let st;
+    try {
+      st = lstatSync(f);
+    } catch (err) {
+      if (err?.code === 'ENOENT') return null;
+      throw err;
+    }
+    if (st.isFile()) return { f, size: st.size };
+    return st.isSymbolicLink() ? `l:${readlinkSync(f)}` : st.isDirectory() ? 'd' : 'o';
+  };
+  // Files the same size first, then their bytes: one too big to read is no match.
+  const same = (a, b) =>
+    a && b && typeof a === 'object' && typeof b === 'object'
+      ? a.size === b.size && readFileSync(a.f).equals(readFileSync(b.f))
+      : a === b;
+  try {
+    const was = snap ? kind(join(snap, CODEX_CACHE)) : null;
+    const at = join(home, CODEX_CACHE);
+    const now = kind(at);
+    if (same(now, was)) return null;
+    if (now === 'd' || now === 'o') {
+      mkdirSync(dirname(aside), { recursive: true, mode: 0o700 });
+      renameSync(at, aside);
+    } else if (now !== null) unlinkSync(at);
+    if (was !== null) cpSync(join(snap, CODEX_CACHE), at, { recursive: true, verbatimSymlinks: true });
+    return same(kind(at), was) ? 'put back' : 'changed';
+  } catch {
+    return 'changed';
+  }
 }
 /** Codex's settings kept aside before a run, at most this much, so they can be put back as they were. */
 const SNAPSHOT_MAX = 50 * 1024 * 1024;
@@ -3469,7 +3660,7 @@ export function codexPutBack(snap, aside, before, home = codexHome()) {
   } catch {
     return false;
   }
-  return codexSettingsSum(home) === before;
+  return codexSettingsSame(before, codexSettingsSum(home));
 }
 /** Paths in the home folder a Codex run may read: git's config and the toolchains (HOME_READABLE, HOME_KEEP's leaves). */
 export const homeReadsOf = (home) => [
@@ -4187,7 +4378,12 @@ export function startCodex(
   const snapped = codexSnapshot(snap);
   // From here until its record is kept, any throw puts Codex's settings back if they moved and drops the copy (46, 74).
   const unsnap = () => {
-    if (snapped && codexSettingsSum() !== codexSum)
+    const cache = codexCacheBack(snapped ? snap : null, join(dir, `${job.id}.models_cache`));
+    if (cache) log({ event: `codex models cache ${cache}`, job: job.id });
+    const now = snapped ? codexSettingsSum() : null;
+    if (now !== null && (codexOver(codexSum) || codexOver(now)))
+      log({ event: 'codex settings too many to check', job: job.id });
+    if (now !== null && !codexSettingsSame(codexSum, now))
       codexPutBack(snap, join(dir, `${job.id}.set-aside`), codexSum);
     rmSync(snap, { recursive: true, force: true });
   };
@@ -5595,7 +5791,8 @@ async function reportCodex(now = Date.now()) {
 /**
  * Codex's own settings after a run: null as they were; else put back from their copy, what the run made set aside in
  * this runner's own folder (`codex settings put back`), or, with no copy to put back, said (`codex settings changed`).
- * Its record says it was done, so a look that follows doesn't do it again.
+ * Its models cache first, after every run: as it was (codexCacheBack), on a line of its own; one that can't be put back
+ * is a change of settings. Its record says it was done, so a look that follows doesn't do it again.
  */
 function codexSettingsBack(job, rec) {
   if (rec.settingsBack) return rec.settingsBack;
@@ -5604,18 +5801,38 @@ function codexSettingsBack(job, rec) {
     if (typeof rec.codexSnap === 'string' && basename(rec.codexSnap) === `${job}.settings`)
       rmSync(rec.codexSnap, { recursive: true, force: true });
   };
-  if (typeof rec.codexSum !== 'string' || codexSettingsSum() === rec.codexSum) {
-    drop();
-    return null;
+  // Codex's models cache as it was, whatever else the run did (76): its own quiet line, its verdict kept before anything
+  // else. One that couldn't be put back makes the run's answer a change of settings, after its settings are summed and
+  // put back as ever.
+  let cache = rec.cacheBack;
+  if (!cache) {
+    const said = codexCacheBack(
+      typeof rec.codexSnap === 'string' ? rec.codexSnap : null,
+      join(HOME, 'codex', `${job}.models_cache`),
+    );
+    if (said) log({ event: `codex models cache ${said}`, job });
+    cache = said ?? 'same';
+    startedKeep(job, { cacheBack: cache });
   }
-  const back =
-    typeof rec.codexSnap === 'string' &&
-    codexPutBack(rec.codexSnap, join(HOME, 'codex', `${job}.set-aside`), rec.codexSum)
-      ? 'codex settings put back'
-      : 'codex settings changed';
+  const cacheHeld = cache !== 'changed';
+  let back = null;
+  const now = typeof rec.codexSum === 'string' ? codexSettingsSum() : null;
+  if (now !== null && (codexOver(rec.codexSum) || codexOver(now)))
+    log({ event: 'codex settings too many to check', job });
+  if (now !== null && !codexSettingsSame(rec.codexSum, now)) {
+    back =
+      typeof rec.codexSnap === 'string' &&
+      codexPutBack(rec.codexSnap, join(HOME, 'codex', `${job}.set-aside`), rec.codexSum)
+        ? 'codex settings put back'
+        : 'codex settings changed';
+    log({ event: back, job });
+  }
   drop();
-  log({ event: back, job });
-  startedKeep(job, { settingsBack: back });
+  if (!cacheHeld && back !== 'codex settings changed') {
+    back = 'codex settings changed';
+    log({ event: back, job });
+  }
+  if (back) startedKeep(job, { settingsBack: back });
   return back;
 }
 /**
