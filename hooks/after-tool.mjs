@@ -62,11 +62,14 @@ async function main() {
   } catch {}
   const session = input.session_id;
   if (typeof session !== 'string' || !SESSION_ID.test(session)) return;
-  // After post_update, by any name it is installed under: tell Rhesa where the ask was made (session-hook.mjs askedHere),
-  // beside ending a prompt, never before it, so a slow Rhesa can't hold the hook past its five seconds.
+  // After post_update, by any name it is installed under, or ask under Rhesa's own two names only: tell Rhesa where the
+  // ask was made (session-hook.mjs askedHere), beside ending a prompt, never before it, so a slow Rhesa can't hold the
+  // hook past its five seconds.
   const asked =
     input.hook_event_name === 'PostToolUse' &&
-    /^mcp__[A-Za-z0-9_-]+__post_update$/.test(String(input.tool_name ?? ''))
+    /^mcp__(?:[A-Za-z0-9_-]+__post_update|(?:rhesa|plugin_rhesa_rhesa)__ask)$/.test(
+      String(input.tool_name ?? ''),
+    )
       ? import('./session-hook.mjs').then((h) => h.askedHere(input)).catch(() => 0)
       : null;
   let marker = true;

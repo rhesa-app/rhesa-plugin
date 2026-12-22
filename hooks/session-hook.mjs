@@ -714,8 +714,11 @@ async function waiting(input) {
   });
   return 0;
 }
-/** post_update however it is installed: `mcp__rhesa__…`, `mcp__plugin_rhesa_rhesa__…`, a server renamed. */
-export const POST_UPDATE = /^mcp__[A-Za-z0-9_-]+__post_update$/;
+/**
+ * post_update however it is installed: `mcp__rhesa__…`, `mcp__plugin_rhesa_rhesa__…`, a server renamed; and ask (a
+ * kit card's hook id, bound by the same rule) only under Rhesa's own two names, since many servers have an `ask`.
+ */
+export const POST_UPDATE = /^mcp__(?:[A-Za-z0-9_-]+__post_update|(?:rhesa|plugin_rhesa_rhesa)__ask)$/;
 /** post_update's own block for an ask (copy-mcp.ts `MCP.said.ask`): the id, then Rhesa's short fixed sentence. */
 const ASK_BLOCK = /^Rhesa ask (k-[a-z]{10}): [^\n]{1,100}$/;
 /**
