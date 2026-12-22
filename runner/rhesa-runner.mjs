@@ -4722,8 +4722,29 @@ export function stopJob(jobId) {
   const s = Array.isArray(list) ? list.find((x) => x?.id === short) : null;
   if (!s || s.name !== `rhesa ${rec.ref}`) throw Error('not started here');
   if (s.state !== 'working' && s.state !== 'blocked') throw Error('not running');
+  // Blocked with its process gone (Claude Code stopped it after an hour idle), and no other listing of that same
+  // conversation running: nothing runs to stop, and `claude stop` refuses one ("couldn't confirm … was stopped"). It is
+  // stopped: recorded so here, so it is told as stopped and never continued (22 Dec 2026). A live one is stopped by
+  // Claude Code, and its failure still refuses.
+  const alive =
+    liveListing(s) ||
+    list.some(
+      (x) =>
+        x !== s &&
+        typeof s.sessionId === 'string' &&
+        x?.sessionId === s.sessionId &&
+        (x.state === 'working' || liveListing(x)),
+    );
+  if (s.state === 'blocked' && !alive) {
+    startedKeep(jobId, { stoppedAt: Date.now() });
+    return short;
+  }
   const out = spawnSync(CLAUDE, ['stop', short], { encoding: 'utf8' });
-  if (out.status !== 0) throw Error(printable(out.stderr || 'claude stop failed').slice(0, 120));
+  // Its own words stay in this computer's log; Rhesa hears the plain reason, so the run's line says what happened.
+  if (out.status !== 0) {
+    log({ event: 'claude stop failed', job: jobId, said: printable(out.stderr || '').slice(0, 120) });
+    throw Error('claude stop failed');
+  }
   startedKeep(jobId, { stoppedAt: Date.now() });
   return short;
 }
@@ -4755,7 +4776,7 @@ export function restartJob(r, repo) {
   // after an hour away (Claude Code's agent view): resumed, as a clean end is (21 Dec 2026).
   // Only with its process gone, whatever its state (Claude Code lists `pid` and `status` only while it runs), and no
   // other listing of that same conversation running (one opened by hand): never resumed beside a live one.
-  const live = (x) => x?.pid !== undefined || !!x?.status || !!x?.waitingFor;
+  const live = liveListing;
   if (
     s.state === 'working' ||
     live(s) ||
@@ -4825,11 +4846,7 @@ async function restarts(list, pin, now) {
       why = UNREADABLE;
     }
     // A restart is a start: only with room, as a job.
-    if (
-      !why &&
-      sessionsOf(c).filter((x) => x.state === 'working' || x.state === 'blocked').length >= (c.max ?? 3)
-    )
-      why = 'full';
+    if (!why && holding(c) >= (c.max ?? 3)) why = 'full';
     let session = null;
     if (!why)
       try {
@@ -4944,6 +4961,18 @@ export const sessionsSeen = (c) => {
 };
 /** The same where a folder's list it couldn't read counts as none, as taking jobs and reporting always have. */
 const sessionsOf = (c) => c.repos.flatMap((repo) => sessionsSeen({ ...c, repos: [repo] }) ?? []);
+/**
+ * A listing whose process runs: Claude Code lists `pid` and `status` only while it does, `waitingFor` only while it
+ * waits on a prompt (its agent view, 22 Dec 2026).
+ */
+export const liveListing = (x) => x?.pid !== undefined || !!x?.status || !!x?.waitingFor;
+/**
+ * The runs that hold one of this computer's places: working, or blocked with its process still there. A blocked one
+ * whose process is gone (Claude Code stops an idle one after an hour) holds none: on the founder's Mac three such held
+ * every place for ten hours and nothing new started (22 Dec 2026).
+ */
+export const holding = (c) =>
+  sessionsOf(c).filter((s) => s.state === 'working' || (s.state === 'blocked' && liveListing(s))).length;
 
 /**
  * Checked again right before it starts, from the settings as they are now and the clock now: a pause, a repo taken
@@ -5023,9 +5052,10 @@ export async function once(now = Date.now(), wait = 25) {
   const c = config();
   // Only as many as there's room for: the rest stay queued on Rhesa, never dropped. Paused or full, it asks for none,
   // and still takes the stops waiting for it: stopping is the safe direction. A pairing with no passkey asks for none.
-  const going =
-    sessionsOf(c).filter((s) => s.state === 'working' || s.state === 'blocked').length + codexGoing();
+  const going = holding(c) + codexGoing();
   const room = c.paused || !takesJobs(pin) ? 0 : Math.max(Math.min((c.max ?? 3) - going, 10), 0);
+  // Why it asks for none, so Rhesa can say so on the runs waiting for it: paused here, or full (how many hold it).
+  const why = c.paused ? 'paused' : takesJobs(pin) && room === 0 ? `full:${Math.min(going, 99)}` : '';
   // Which products this Mac allows, so Rhesa offers its one key only for those (docs/loop.md). Ids only, no folders.
   const products = [...new Set(c.repos.map((r) => r.product))].join(',');
   const got = await (
@@ -5034,7 +5064,7 @@ export async function once(now = Date.now(), wait = 25) {
         Object.entries(codexStates(c))
           .map(([p, s]) => `${p}:${s}`)
           .join(','),
-      )}${SELF ? `&runner=${SELF}` : ''}`,
+      )}${SELF ? `&runner=${SELF}` : ''}&room=${why}`,
       {
         // Its wait and a full minute more: Rhesa marks a stop or a job delivered before it answers, so a look given up
         // too soon could lose one. A reply lost on the way (the connection or the Worker gone) still can, as before.
@@ -5920,7 +5950,8 @@ export function gitlinksMoved(git, from, tip) {
  */
 async function pushAndOpen(jobId) {
   const rec = started()[jobId];
-  if (!rec?.push || rec.pushing) return false;
+  // A run stopped here is never pushed, however it ended after (resumed by hand, say): the Stop was the person's word.
+  if (!rec?.push || rec.pushing || rec.stoppedAt) return false;
   startedKeep(jobId, { pushing: true });
   try {
     const t = await (await api(`/v1/runner/jobs/${encodeURIComponent(jobId)}/title`, {}))
@@ -5990,7 +6021,7 @@ export async function report(now = Date.now()) {
     for (const s of list) {
       const ref = /^rhesa (R-\d{3,9})$/.exec(s.name ?? '')?.[1];
       if (!ref) continue;
-      const state = ['working', 'blocked', 'done', 'failed', 'stopped'].includes(s.state) ? s.state : null;
+      let state = ['working', 'blocked', 'done', 'failed', 'stopped'].includes(s.state) ? s.state : null;
       // Where it works: once the session moved into a worktree of its own, that folder and its branch.
       const moved = typeof s.cwd === 'string' && s.cwd !== repo.path && existsSync(s.cwd);
       // Which job it is, from this Mac's own record of what it started: its short id, or the worktree its Start named
@@ -6002,6 +6033,8 @@ export async function report(now = Date.now()) {
           r?.path === repo.path &&
           (r?.short === s.id || (moved && basename(s.cwd) === worktreeOf({ ref: r?.ref, id }))),
       )?.[0];
+      // Stopped here while its process was already gone (stopJob): stopped, whatever its listing still says.
+      if (job && started()[job]?.stoppedAt && state === 'blocked' && !liveListing(s)) state = 'stopped';
       // Ended: its cache folder goes (a restart makes what it needs again, in the same allowed place).
       if (job && ['done', 'failed', 'stopped'].includes(state ?? '')) dropCache(started()[job]?.cache);
       const folder = moved ? basename(s.cwd).slice(0, 120) : null;
@@ -6312,8 +6345,7 @@ export async function tick(now = Date.now()) {
       await once(Date.now(), 0);
       return 30_000;
     }
-    const going =
-      sessionsOf(c).filter((s) => s.state === 'working' || s.state === 'blocked').length + codexGoing();
+    const going = holding(c) + codexGoing();
     if ((c.max ?? 3) - going <= 0) {
       await once(Date.now(), 0);
       return 15_000;
