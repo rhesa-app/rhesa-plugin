@@ -188,8 +188,11 @@ const macProven = () =>
   TESTING && process.env.RHESA_MAC_PROVEN ? process.env.RHESA_MAC_PROVEN === '1' : MAC_CODEX_PROVEN;
 /** netcat, for the wall's network try on a Mac (a listener on 127.0.0.1 only: nothing leaves the computer). */
 const NC = (TESTING && process.env.RHESA_NC) || '/usr/bin/nc';
-/** The look for jobs that says it runs Codex jobs and checks their sentence (`does`): 9 (docs/runs.md). */
-export const PROTOCOL = 9;
+/**
+ * The look for jobs, saying what this runner checks (docs/runs.md): 9 runs Codex jobs and checks their sentence
+ * (`does`); 10 also takes a restart signed by Rhesa's key where it takes a Start so (signedFor 'restart', 21 Dec 2026).
+ */
+export const PROTOCOL = 10;
 /**
  * What a Codex run does, as the Start card says it before the press and as the job it signs holds it word for word
  * (the lead's decision of 19 Dec 2026, step 5): a job whose sentence isn't exactly this is refused.
@@ -481,7 +484,8 @@ export function restartRefusal(r, a, pin, { now, mine, seen, repos }) {
   if (rec.restarts?.day === today && rec.restarts.n >= RESTARTS_A_DAY) return 'too many today';
   // Signed as a Start is, never less, whatever this Mac's own setting for notes (#677's read, H1).
   if (!a) return 'unsigned';
-  const why = signedBy('restart', canonical(r), a, pin);
+  // As a Start: the pinned passkey's, or Rhesa's key only where this pin takes a Start by it (Face ID off here).
+  const why = signedFor('restart', canonical(r), a, pin);
   if (why) return why;
   if (seen(r.nonce)) return 'replayed';
   return null;
@@ -4658,9 +4662,20 @@ export function restartJob(r, repo) {
   }
   const s = Array.isArray(list) ? list.find((x) => x?.id === short) : null;
   if (!s || s.name !== `rhesa ${rec.ref}`) throw Error('not started here');
-  if (s.state === 'working' || s.state === 'blocked') throw Error('going');
+  // Going, or waiting on a live prompt here (Claude Code names one in `waitingFor`, while its process waits): never
+  // resumed beside it. Blocked with nothing open is a run that ended its turn on its own question, its process stopped
+  // after an hour away (Claude Code's agent view): resumed, as a clean end is (21 Dec 2026).
+  // Only with its process gone, whatever its state (Claude Code lists `pid` and `status` only while it runs), and no
+  // other listing of that same conversation running (one opened by hand): never resumed beside a live one.
+  const live = (x) => x?.pid !== undefined || !!x?.status || !!x?.waitingFor;
+  if (
+    s.state === 'working' ||
+    live(s) ||
+    list.some((x) => x !== s && typeof s.sessionId === 'string' && x?.sessionId === s.sessionId && live(x))
+  )
+    throw Error('going');
   // Only a clean end: a session stopped by hand (`claude stop`), failed or anything else isn't resumed (#677's read).
-  if (s.state !== 'done') throw Error('not a clean end');
+  if (s.state !== 'done' && s.state !== 'blocked') throw Error('not a clean end');
   const wt = join(realOf(repo.path), '.claude', 'worktrees', worktreeOf({ ref: r.ref, id: r.job }));
   if (typeof s.cwd !== 'string' || !existsSync(wt) || !existsSync(s.cwd) || realOf(s.cwd) !== realOf(wt))
     throw Error('not in its own worktree');
@@ -5692,7 +5707,15 @@ export async function report(now = Date.now()) {
       const sessionId =
         typeof s.sessionId === 'string' && /^[A-Za-z0-9-]{8,64}$/.test(s.sessionId) ? s.sessionId : null;
       const key = `${repo.path}|${s.id}`;
-      const now = `${state}|${s.waitingFor ?? ''}|${folder ?? ''}|${branch ?? ''}|${sessionId ?? ''}`;
+      // What it waits on at this Mac: Claude Code's own word, or "waiting" where its process waits with none named, so
+      // Rhesa never reads a live prompt as a run that only ended its turn (21 Dec 2026, its restart rule).
+      // And a blocked one whose process is busy says so too: only a blocked one with no process may be continued.
+      const waitingFor = s.waitingFor
+        ? String(s.waitingFor)
+        : s.state === 'blocked' && (s.status === 'waiting' || s.status === 'busy')
+          ? s.status
+          : '';
+      const now = `${state}|${waitingFor}|${folder ?? ''}|${branch ?? ''}|${sessionId ?? ''}`;
       if (!state || last.get(key) === now) continue;
       // Remembered only once Rhesa took it: a post that failed is sent again on the next look.
       const r = await api('/v1/runner/sessions', {
@@ -5702,7 +5725,7 @@ export async function report(now = Date.now()) {
           product: repo.product,
           session: String(s.id).slice(0, 40),
           state,
-          ...(s.waitingFor ? { waitingFor: String(s.waitingFor).slice(0, 40) } : {}),
+          ...(waitingFor ? { waitingFor: waitingFor.slice(0, 40) } : {}),
           ...(job ? { job } : {}),
           ...(sessionId ? { sessionId } : {}),
           ...(folder ? { folder } : {}),
