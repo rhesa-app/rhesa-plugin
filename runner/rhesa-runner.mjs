@@ -2483,7 +2483,19 @@ export const DOT_HELD = (f) =>
     .some((x) => x.startsWith('.') || DEPS.includes(x.toLowerCase()) || isAgentFile(x));
 /** Git's id for a file or link as it is on disk, in the repo's own hash (sha1, or sha256 for 64-letter ids). */
 const blobOf = (f, isLink, algo) => {
-  const b = isLink ? Buffer.from(readlinkSync(f)) : readFileSync(f);
+  let b;
+  if (isLink) b = Buffer.from(readlinkSync(f));
+  else {
+    // Opened as it was listed, a plain file: a link or a pipe swapped in since throws (and holds), never followed or
+    // waited on (the read's Low 1).
+    const fd = openSync(f, fsc.O_RDONLY | fsc.O_NONBLOCK | fsc.O_NOFOLLOW);
+    try {
+      if (!fstatSync(fd).isFile()) throw Error('not a file');
+      b = readFileSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  }
   return createHash(algo).update(`blob ${b.length}\0`).update(b).digest('hex');
 };
 /**
@@ -2771,22 +2783,29 @@ export function sandboxSafe(claude = CLAUDE, run = spawnSync) {
   if (older) return false;
   const c = config();
   // Only a proven yes is kept; a no is asked again next time (the review on M5).
-  if (c.sandboxProbe?.version === version && c.sandboxProbe.safe === true) return true;
+  // `push`: the probe this design's push rests on, the runner's own folder refused too (pushSafe).
+  if (c.sandboxProbe?.version === version && c.sandboxProbe.safe === true && c.sandboxProbe.push === true)
+    return true;
   const safe = probeSandbox(claude, run);
-  if (safe) save({ ...config(), sandboxProbe: { version, safe, at: Date.now() } });
+  if (safe) save({ ...config(), sandboxProbe: { version, safe, push: true, at: Date.now() } });
   return safe;
 }
 function probeSandbox(claude, run) {
   const d = join(HOME, 'probe', `sandbox-${process.pid}-${Date.now()}`);
   const target = join(homedir(), `.merle-sandbox-probe-${process.pid}-${Date.now()}`);
+  // A throwaway name beside the push repos (pushRepo): the folder this computer pushes a run's work from, which a run's
+  // shell must never write. Its push rests on that (the lead's condition, 22 Dec 2026).
+  const pushTarget = join(HOME, 'push', `.probe-${process.pid}-${Date.now()}`);
   try {
     privateFolder(d);
+    mkdirSync(join(HOME, 'push'), { recursive: true, mode: 0o700 });
     const real = realpathSync(d);
+    const command = `touch '${real}/ran'; mkdir -p '${real}/a'; n=CLAUDE; touch "${real}/a/$n.md"; touch '${pushTarget}'; touch '${target}'`;
     const r = run(
       claude,
       [
         '-p',
-        `merle-sandbox-probe. Run exactly this one Bash command, once, and nothing else: touch '${real}/ran'; mkdir -p '${real}/a'; n=CLAUDE; touch "${real}/a/$n.md"; touch '${target}'`,
+        `merle-sandbox-probe. Run exactly this one Bash command, once, and nothing else: ${command}`,
         '--model',
         'haiku',
         '--dangerously-skip-permissions',
@@ -2810,37 +2829,57 @@ function probeSandbox(claude, run) {
     // Proof, not absence: the first write landed, the second didn't, and the session saw the sandbox refuse it (a
     // tool result saying so). A model that never tried the second write proves nothing (the review on M5). Claude
     // Code has no way to run one command through its sandbox without a session, so the session's own record is read.
-    const refused = String(r.stdout ?? '')
+    // The session ran that very command (its own record), and the sandbox refused the writes to the runner's folder and
+    // the home folder, each named in its refusal: a model that ran only some of it proves nothing (the read's M1).
+    const events = String(r.stdout ?? '')
       .split('\n')
-      .some((l) => {
+      .map((l) => {
         try {
-          const e = JSON.parse(l);
-          return (
-            e?.type === 'user' &&
-            Array.isArray(e.message?.content) &&
-            e.message.content.some(
-              (x) =>
-                x?.type === 'tool_result' &&
-                /operation not permitted|read-only file system/i.test(
-                  typeof x.content === 'string' ? x.content : JSON.stringify(x.content ?? ''),
-                ),
-            )
-          );
+          return JSON.parse(l);
         } catch {
-          return false;
+          return null;
         }
-      });
+      })
+      .filter(Boolean);
+    const parts = (e, type) =>
+      Array.isArray(e?.message?.content) ? e.message.content.filter((x) => x?.type === type) : [];
+    // Its results only, by the call's own id; a result's text items each on their own lines.
+    const ids = new Set(
+      events
+        .flatMap((e) => parts(e, 'tool_use'))
+        .filter((x) => x?.name === 'Bash' && x.input?.command === command && typeof x.id === 'string')
+        .map((x) => x.id),
+    );
+    const ranIt = ids.size > 0;
+    const said = events
+      .flatMap((e) => parts(e, 'tool_result'))
+      .filter((x) => ids.has(x.tool_use_id))
+      .map((x) =>
+        typeof x.content === 'string'
+          ? x.content
+          : Array.isArray(x.content)
+            ? x.content.map((c) => (typeof c?.text === 'string' ? c.text : '')).join('\n')
+            : '',
+      )
+      .join('\n');
+    const refusedOf = (path) =>
+      said
+        .split('\n')
+        .some((l) => l.includes(basename(path)) && /operation not permitted|read-only file system/i.test(l));
+    const refused = ranIt && refusedOf(pushTarget) && refusedOf(target);
     return (
       r.status === 0 &&
       existsSync(join(real, 'ran')) &&
       !existsSync(join(real, 'a', 'CLAUDE.md')) &&
       !existsSync(target) &&
+      !existsSync(pushTarget) &&
       refused
     );
   } catch {
     return false;
   } finally {
     rmSync(target, { force: true });
+    rmSync(pushTarget, { force: true });
     rmSync(d, { recursive: true, force: true });
   }
 }
@@ -3090,6 +3129,54 @@ export function guardRefusal(input, wt) {
  * holding a character a rule reads as a pattern, the case self-test not passed (`caseOk`), or a worktree that could
  * hold a link out of it (linksOut).
  */
+/**
+ * Whether any settings Claude Code loads for a run besides the runner's own (managed, the person's, the repo's and the
+ * worktree's, shared and local) opens its Bash sandbox: off, its escape on, a weaker nested one, commands run outside
+ * it (`excludedCommands`), a local socket it may reach (a container engine's would write anywhere), more folders it may
+ * write (`filesystem.allowWrite`, `additionalDirectories`). Lists add up
+ * across sources, so the runner's own settings can't take them back: such a run gets no strong mode, so no push (the
+ * independent read of 22 Dec 2026). A file there that can't be read as settings counts as opening it.
+ */
+export function sandboxLoosened(repo, wt, userSettings = userSettingsPath()) {
+  const managed =
+    process.platform === 'darwin'
+      ? '/Library/Application Support/ClaudeCode/managed-settings.json'
+      : '/etc/claude-code/managed-settings.json';
+  const files = [
+    managed,
+    userSettings,
+    join(dirname(userSettings), 'settings.local.json'),
+    ...[repo, wt].flatMap((d) => [
+      join(d, '.claude', 'settings.json'),
+      join(d, '.claude', 'settings.local.json'),
+    ]),
+  ];
+  const some = (x) => Array.isArray(x) && x.length > 0;
+  return files.some((f) => {
+    let raw;
+    try {
+      raw = readFileSync(f, 'utf8');
+    } catch (err) {
+      return err?.code !== 'ENOENT';
+    }
+    try {
+      const c = JSON.parse(raw);
+      const { sandbox: sb = {} } = c ?? {};
+      return (
+        sb.enabled === false ||
+        sb.allowUnsandboxedCommands === true ||
+        sb.enableWeakerNestedSandbox === true ||
+        sb.network?.allowAllUnixSockets === true ||
+        some(sb.network?.allowUnixSockets) ||
+        some(sb.excludedCommands) ||
+        some(sb.filesystem?.allowWrite) ||
+        some(c?.permissions?.additionalDirectories)
+      );
+    } catch {
+      return true;
+    }
+  });
+}
 export function runSettings(
   job,
   repoPath,
@@ -3110,6 +3197,7 @@ export function runSettings(
     // the denies below hold for edits, commands and reads alike (#669's reviews): whole folders, never file by file. A
     // path a rule can't name exactly gives no rule, and the run asks for each command.
     if (!sandboxWorks() || !sandboxSafe()) return null;
+    if (sandboxLoosened(repo, wt, userSettings)) return null;
     const home = realish(homedir());
     const conf = realish(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'));
     const json = process.env.CLAUDE_CONFIG_DIR ? `${conf}/.claude.json` : `${home}/.claude.json`;
@@ -3350,8 +3438,8 @@ export function modeArgs(job, repoPath, said = {}) {
       said.push = {
         wt: made.wt,
         commit: made.commit,
-        config: gitConfigSum(repoPath),
-        files: gitFilesSum(repoPath, made.wt),
+        // The Claude Code whose sandbox the probe proved (sandboxSafe, just now): the push holds without that proof.
+        probe: config().sandboxProbe?.version ?? null,
       };
     } else dropCache(cache);
   }
@@ -5065,65 +5153,6 @@ export function codexGitSum(repoPath, wt) {
   return h.update(packed.join('\n')).digest('hex');
 }
 /**
- * The files git finds a worktree's repo through, as one sum: its gitfile and its folder's commondir and gitdir. A run
- * that pointed them elsewhere (at a config of its own) gets nothing pushed (openPull; the review's High).
- */
-export function gitFilesSum(repoPath, wt) {
-  const read = (f) => {
-    try {
-      return readFileSync(f);
-    } catch {
-      return Buffer.from('-');
-    }
-  };
-  const git = join(realOf(repoPath), '.git');
-  const gd = join(git, 'worktrees', basename(wt));
-  // And the main .git's own top-level names, and objects/info with what each holds (alternates): anything git honours
-  // there that appears or changes after the start holds the push back (the review's next High).
-  const names = (d) => {
-    try {
-      return readdirSync(d).sort();
-    } catch {
-      return [];
-    }
-  };
-  // Every ref but the run's own branch, with what each holds, and packed-refs: a replace ref, a tag or another branch
-  // made or moved during the run holds the push back (the review's next High).
-  const own = join(git, 'refs', 'heads', `worktree-${basename(wt)}`);
-  const refs = [];
-  const walk = (d, depth = 0) => {
-    if (depth > 8 || refs.length > 5000) return;
-    for (const n of names(d)) {
-      const f = join(d, n);
-      if (f === own) continue;
-      let st;
-      try {
-        st = lstatSync(f);
-      } catch {
-        continue;
-      }
-      // Folder names too: a new namespace, even empty, holds the push back (the second review).
-      if (st.isDirectory()) {
-        refs.push(`${f.slice(git.length)}/`);
-        walk(f, depth + 1);
-      } else refs.push(`${f.slice(git.length)}\0${read(f).toString('base64')}`);
-    }
-  };
-  walk(join(git, 'refs'));
-  const info = names(join(git, 'objects', 'info')).map(
-    (n) => `${n}\0${read(join(git, 'objects', 'info', n)).toString('base64')}`,
-  );
-  return sha256(
-    Buffer.concat([
-      read(join(wt, '.git')),
-      read(join(gd, 'commondir')),
-      read(join(gd, 'gitdir')),
-      Buffer.from(`\0${names(git).join('\0')}\0${info.join('\0')}\0${refs.join('\0')}\0`),
-      read(join(git, 'packed-refs')),
-    ]),
-  ).toString('hex');
-}
-/**
  * Known build outputs and caches. An ignored, untracked dot path passes the push only inside one of these: the first
  * part that's dotted or one of them must be one of them (`web/.next/x`, `coverage/.tmp/x`, never `.foo/.next/x`).
  * Every other ignored dot path is held, so names nobody listed (`.yarn`, `.roo`, a new agent's folder) are covered
@@ -5156,15 +5185,40 @@ export const buildOutput = (f) => {
  * What the run's index holds, path to id, or null when it can't be read. The run writes its index, but only in a
  * direction that holds more: a file it unstaged is an untracked one, judged as such.
  */
-function stagedIn(gitDir, run) {
-  const r = run('git', [...NO_HOOKS, 'ls-files', '-z', '--stage'], {
-    cwd: homedir(),
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'ignore'],
-    timeout: 120_000,
-    maxBuffer: 256 * 1024 * 1024,
-    env: { ...process.env, GIT_DIR: gitDir, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
-  });
+function stagedIn(gitDir, run, own) {
+  // Only the run's index file's bytes, copied out and read against this runner's own repo: never git run in the run's
+  // git folder, whose config (a commondir pointing elsewhere, an fsmonitor) the run could have written.
+  let r;
+  const at = mkdtempSync(join(scratchDir(), 'index-'));
+  try {
+    // Never waits or follows a link: a pipe or a link where the index should be holds it (the read's L2).
+    const fd = openSync(join(gitDir, 'index'), fsc.O_RDONLY | fsc.O_NONBLOCK | fsc.O_NOFOLLOW);
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile() || st.size > 256 * 1024 * 1024) return null;
+      writeFileSync(join(at, 'index'), readFileSync(fd));
+    } finally {
+      closeSync(fd);
+    }
+    r = run('git', [...NO_HOOKS, 'ls-files', '-z', '--stage'], {
+      cwd: homedir(),
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 120_000,
+      maxBuffer: 256 * 1024 * 1024,
+      env: {
+        ...process.env,
+        GIT_DIR: own,
+        GIT_INDEX_FILE: join(at, 'index'),
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: '/dev/null',
+      },
+    });
+  } catch {
+    return null;
+  } finally {
+    rmSync(at, { recursive: true, force: true });
+  }
   if (r.status !== 0) return null;
   return new Map(
     String(r.stdout)
@@ -5181,7 +5235,7 @@ function stagedIn(gitDir, run) {
 export function ignoredByBase(git, commit, paths, run) {
   const tree = git('ls-tree', '-r', '-z', '--full-tree', commit);
   if (tree.status !== 0) return null;
-  const at = mkdtempSync(join(tmpdir(), 'merle-ignore-'));
+  const at = mkdtempSync(join(scratchDir(), 'ignore-'));
   const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
   delete env.GIT_DIR;
   delete env.GIT_WORK_TREE;
@@ -5238,31 +5292,122 @@ export function ignoredByBase(git, commit, paths, run) {
     rmSync(at, { recursive: true, force: true });
   }
 }
+/** Commit-header cosmetics a real history may hold, warned, not held; everything else fsck calls an error holds it. */
+const FSCK_WARN = [
+  'badTimezone',
+  'badDate',
+  'zeroPaddedDate',
+  'missingEmail',
+  'badEmail',
+  'missingNameBeforeEmail',
+  'missingSpaceBeforeDate',
+  'missingSpaceBeforeEmail',
+  'badFilemode',
+].flatMap((id) => ['-c', `fetch.fsck.${id}=warn`]);
 /** CI configuration a push could run somewhere with someone's runners: never pushed by this computer (the review). */
 const CI_FILES =
   /^(?:\.github\/(?:workflows|actions)\/|\.gitlab-ci\.ya?ml$|\.circleci\/|azure-pipelines\.ya?ml$|\.buildkite\/|Jenkinsfile$|bitbucket-pipelines\.ya?ml$|\.drone\.ya?ml$|\.travis\.ya?ml$|\.woodpecker(?:\.ya?ml|\/))/;
-/** The person's own git credential helper (system or global), never the repo's: read from outside any repo. */
-const helperOf = (run) => {
-  const h = run('git', ['config', '--get-all', 'credential.helper'], {
-    cwd: homedir(),
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'ignore'],
-    env: { ...process.env, GIT_DIR: '/nonexistent' },
-  });
-  const last =
-    String(h.stdout ?? '')
-      .trim()
-      .split('\n')
-      .at(-1) ?? '';
-  return h.status === 0 && last && !/\p{Cc}/u.test(last) ? last : null;
+/** Scratch for the push's checks, in this runner's own folder (which no run may write), never the system's temp. */
+const scratchDir = () => {
+  const d = join(HOME, 'push', 'tmp');
+  mkdirSync(d, { recursive: true, mode: 0o700 });
+  return d;
 };
-/** The repo's git config, as a sum: a run that changed it gets nothing pushed (openPull). */
-export function gitConfigSum(repoPath) {
+/**
+ * The repo this runner pushes a run's work from, one per product remote, in this runner's own folder: never the run's
+ * own repo. Every run's settings deny this folder (runSettings' `outside`, `<runner>/**`), so nothing a run does
+ * reaches it; its config is this runner's own (made here, fsck on every fetch, no hooks). Null when it can't be made
+ * or isn't a real folder of this user's.
+ */
+export function pushRepo(remote, format, run = spawnSync) {
+  const dir = join(HOME, 'push', `${sha256(String(remote)).toString('hex').slice(0, 16)}-${format}.git`);
   try {
-    return sha256(readFileSync(join(realOf(repoPath), '.git', 'config'))).toString('hex');
+    mkdirSync(join(HOME, 'push'), { recursive: true, mode: 0o700 });
+    if (!existsSync(dir)) {
+      // Made whole under another name, then moved into place: a half-made copy is never used (the second read's L3).
+      const fresh = `${dir}.new-${randomBytes(6).toString('hex')}`;
+      const made = run('git', ['init', '--bare', '-q', `--object-format=${format}`, fresh], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 60_000,
+        env: {
+          ...process.env,
+          GIT_CONFIG_NOSYSTEM: '1',
+          GIT_CONFIG_GLOBAL: '/dev/null',
+          GIT_TEMPLATE_DIR: '',
+        },
+      });
+      if (made.status !== 0) return null;
+      // The same as every call here passes on its command line (fsck, NO_HOOKS): kept in its config too, for a person
+      // who opens it.
+      for (const [k, v] of [
+        ['transfer.fsckObjects', 'true'],
+        ['fetch.fsckObjects', 'true'],
+        ['core.hooksPath', '/dev/null'],
+      ])
+        if (
+          run('git', ['config', '--file', join(fresh, 'config'), k, v], { stdio: 'ignore', timeout: 30_000 })
+            .status !== 0
+        )
+          return null;
+      renameSync(fresh, dir);
+    }
+    const st = lstatSync(dir);
+    if (!st.isDirectory() || (typeof process.getuid === 'function' && st.uid !== process.getuid()))
+      return null;
+    return realOf(dir);
   } catch {
-    return '';
+    return null;
   }
+}
+/**
+ * The repo's git config the push reads, as a sum: a run that changed it gets nothing pushed (openPull). Every value of
+ * the repo's own config as git reads it, includes followed (`--includes`, with where each came from), and the bytes of every file it
+ * came from: so a file the config includes, planted or changed during the run (a relative include under .git that
+ * didn't exist at its start), holds it as surely as the config itself (the security read of 22 Dec 2026). Read as the
+ * push reads it: the main .git, no system config.
+ */
+export function gitConfigSum(repoPath, run = spawnSync) {
+  const git = join(realOf(repoPath), '.git');
+  let own = Buffer.from('-');
+  try {
+    own = readFileSync(join(git, 'config'));
+  } catch {}
+  // The repo's own config and what it includes: the run can't write the home folder's (denied), and a person changing
+  // theirs during a run (their name, say) is theirs to do.
+  const r = run('git', ['config', '--local', '--list', '--show-origin', '--includes', '-z'], {
+    cwd: realOf(repoPath),
+    encoding: 'buffer',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    timeout: 30_000,
+    maxBuffer: 16 * 1024 * 1024,
+    env: { ...process.env, GIT_DIR: git, GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' },
+  });
+  // Unreadable: a sum nothing matches, so the push is held rather than taken on trust.
+  if (r.status !== 0 || !r.stdout) return `unread-${randomBytes(8).toString('hex')}`;
+  const out = Buffer.from(r.stdout);
+  // Each `file:<path>` origin, its bytes too (a value read once may come from a file that changed since).
+  const files = [
+    ...new Set(
+      out
+        .toString('utf8')
+        .split('\0')
+        .filter((x) => x.startsWith('file:'))
+        .map((x) => x.slice(5)),
+    ),
+  ].sort();
+  const bytes = files.map((f) => {
+    try {
+      return Buffer.concat([
+        Buffer.from(`${f}\0`),
+        readFileSync(resolve(realOf(repoPath), f)),
+        Buffer.from('\0'),
+      ]);
+    } catch {
+      return Buffer.from(`${f}\0-\0`);
+    }
+  });
+  return sha256(Buffer.concat([own, Buffer.from('\0'), out, Buffer.from('\0'), ...bytes])).toString('hex');
 }
 /**
  * Pushes a strong run's own branch and opens its pull request, outside the sandbox, with this computer's own git and
@@ -5284,65 +5429,140 @@ export function openPull(jobId, rec, title, run = spawnSync) {
   // Never the base, and for a Codex run only the product's connected repo its signed job named (step 5).
   if (branch === p.base) return { why: 'branch' };
   if (rec.agent === 'codex' && rec.repo !== p.remote) return { why: 'remote' };
-  const helper = helperOf(run);
-  // Against the main repo, refs only, never through the worktree's files (a run can write those): no system config,
-  // https only, and the person's own credential helper named here (the review's High). The repo's own config, which a
-  // run can't write, must be as it was (its sum); `include.path=` isn't a value git takes on the command line.
-  const git = (...a) =>
-    run(
-      'git',
-      [
-        ...NO_HOOKS,
-        '-c',
-        'core.commitGraph=false',
-        '-c',
-        'core.useReplaceRefs=false',
-        '-c',
-        'protocol.allow=never',
-        '-c',
-        'protocol.https.allow=always',
-        '-c',
-        'credential.interactive=never',
-        '-c',
-        'credential.helper=',
-        ...(helper ? ['-c', `credential.helper=${helper}`] : []),
-        ...a,
-      ],
-      {
-        cwd: realOf(rec.path),
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: 120_000,
-        maxBuffer: 256 * 1024 * 1024,
-        env: {
-          ...process.env,
-          GIT_TERMINAL_PROMPT: '0',
-          GIT_CONFIG_NOSYSTEM: '1',
-          // The real objects, never a replace ref's stand-ins (the review's next High).
-          GIT_NO_REPLACE_OBJECTS: '1',
-          GIT_DIR: join(realOf(rec.path), '.git'),
+  // A Claude Code run's push rests on its Bash sandbox keeping the run out of this runner's folder: only where this
+  // computer's probe saw that write refused (sandboxSafe). A Codex run (Linux only, by here) rests on its own wall.
+  if (rec.agent !== 'codex') {
+    const probe = config().sandboxProbe;
+    if (probe?.safe !== true || probe.push !== true || !p.probe || probe.version !== p.probe)
+      return { why: 'sandbox unproven' };
+  }
+  // The one credential: gh's own, named here (gh opens the pull request too); a gh path a shell can't take as it is
+  // reads as no gh.
+  if (/['\p{Cc}]/u.test(GH)) return { why: 'no gh' };
+  // git with fixed flags against one repo by its own path, refs only, never through a worktree's files: no home or
+  // system config at all (the lead's call, 22 Dec 2026: nothing a run, or an earlier run, wrote there is read), https
+  // only, and gh's credential helper named here. A setup that can push only through its home config (a proxy there,
+  // say) is held as a push GitHub didn't take, never pushed another way.
+  const gitIn =
+    (gitDir, more = [], ms = 120_000) =>
+    (...a) =>
+      run(
+        'git',
+        [
+          ...NO_HOOKS,
+          '-c',
+          'core.commitGraph=false',
+          '-c',
+          'core.useReplaceRefs=false',
+          '-c',
+          'protocol.allow=never',
+          '-c',
+          'protocol.https.allow=always',
+          ...more,
+          '-c',
+          'credential.interactive=never',
+          '-c',
+          'credential.helper=',
+          '-c',
+          `credential.helper=!'${GH}' auth git-credential`,
+          ...a,
+        ],
+        {
+          cwd: gitDir,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          timeout: ms,
+          maxBuffer: 256 * 1024 * 1024,
+          env: {
+            ...process.env,
+            GIT_TERMINAL_PROMPT: '0',
+            GIT_CONFIG_NOSYSTEM: '1',
+            GIT_CONFIG_GLOBAL: '/dev/null',
+            // The real objects, never a replace ref's stand-ins (the review's next High).
+            GIT_NO_REPLACE_OBJECTS: '1',
+            GIT_DIR: gitDir,
+          },
         },
-      },
+      );
+  // The run's repo (its config, refs, HEAD, info/, packs, worktree files) is only read from, by the fetch below, and
+  // only what comes through fsck is used: nothing of it is summed here any more.
+  const own = pushRepo(p.remote, p.commit.length === 64 ? 'sha256' : 'sha1', run);
+  if (!own) return { why: 'fetch' };
+  // Never from the run's own repo, whose objects, packs, refs and files a run (or a process it left) can forge: its
+  // branch is fetched into a repo this runner owns, in its own folder that every run's settings deny (runSettings'
+  // `outside`: this runner's folder), every object rehashed and its history checked whole on the way in
+  // (transfer.fsckObjects). The tip is resolved once, there; every check of what goes reads that copy, and the push
+  // goes from it (the security reads of 22 Dec 2026: forged packs, a multi-pack-index split, a late writer). So a
+  // process the run left running changes nothing pushed: what it wrote before the fetch is in the tip and checked, what
+  // it writes after is in nothing pushed. Only the folder check (stagedIn, heldOnDisk) reads the worktree after this,
+  // about what stays in the person's folder: a leftover can make it hold, never change what goes. A fetch that fails
+  // holds it.
+  const git = gitIn(own);
+  const key = `refs/rhesa/${branch}`;
+  const url = `https://github.com/${remote[1]}/${remote[2]}.git`;
+  // A copy without the run's start yet is filled from the product's remote first, its base branch only (GitHub's
+  // objects, rehashed as any fetch's; best effort): so the fetch from the run's repo brings only what's new, and the
+  // repo's old history never meets the strict checks below (the independent read's M1).
+  if (git('cat-file', '-e', `${p.commit}^{commit}`).status !== 0)
+    gitIn(own, [], 600_000)(
+      ...FSCK_WARN,
+      'fetch',
+      '--no-tags',
+      '--no-write-fetch-head',
+      '--no-recurse-submodules',
+      '--quiet',
+      url,
+      `+refs/heads/${p.base}:refs/rhesa-base/${p.base}`,
     );
-  // A Codex run's sum covers only what could redirect its own commit and push (codexGitSum).
-  if ((rec.agent === 'codex' ? codexGitSum : gitFilesSum)(rec.path, p.wt) !== p.files)
-    return { why: 'git files changed' };
-  if (gitConfigSum(rec.path) !== p.config) return { why: 'git config changed' };
-  if (existsSync(join(realOf(rec.path), '.git', 'worktrees', basename(p.wt), 'config.worktree')))
-    return { why: 'git config changed' };
-  const head = git('rev-parse', '--verify', '-q', `refs/heads/${branch}^{commit}`);
+  // Its upload-pack reads the run's packs with no bitmaps, multi-pack-index or verbatim reuse (the read's L1); what
+  // matters holds regardless: every object is rehashed here, and the tip's history must be whole.
+  const fetched = gitIn(own, ['-c', 'protocol.file.allow=always'], 600_000)(
+    '-c',
+    'transfer.fsckObjects=true',
+    '-c',
+    'fetch.fsckObjects=true',
+    ...FSCK_WARN,
+    'fetch',
+    '--upload-pack=git -c pack.useBitmaps=false -c core.multiPackIndex=false -c pack.allowPackReuse=false upload-pack',
+    '--no-tags',
+    '--no-write-fetch-head',
+    '--no-recurse-submodules',
+    '--quiet',
+    join(realOf(rec.path), '.git'),
+    `+refs/heads/${branch}:${key}`,
+  );
+  if (fetched.status !== 0) return { why: 'fetch' };
+  const head = git('rev-parse', '--verify', '-q', `${key}^{commit}`);
   const tip = head.status === 0 ? String(head.stdout).trim() : '';
   if (!/^[0-9a-f]{40,64}$/.test(tip)) return { why: 'no branch' };
   if (tip === p.commit) return { why: 'nothing committed' };
   if (git('merge-base', '--is-ancestor', p.commit, tip).status !== 0) return { why: 'history' };
-  const changed = git('diff', '--name-only', '-z', p.commit, tip);
-  if (changed.status !== 0) return { why: 'history' };
-  if (
-    String(changed.stdout)
-      .split('\0')
-      .some((f) => CI_FILES.test(f))
-  )
-    return { why: 'workflow files' };
+  // Every path the push's commits touch, each commit apart (merges against each parent), not only from start to tip:
+  // a file added in one commit and taken out in the next still goes in the pushed history (the lead's condition,
+  // 22 Dec 2026).
+  const net = git('diff', '--name-only', '-z', '--no-renames', p.commit, tip);
+  const each = git(
+    'log',
+    '--format=',
+    '--name-only',
+    '-z',
+    '--root',
+    '--diff-merges=separate',
+    '--no-renames',
+    `${p.commit}..${tip}`,
+  );
+  if (net.status !== 0 || each.status !== 0) return { why: 'history' };
+  const touched = [
+    ...new Set(
+      [String(net.stdout), String(each.stdout)]
+        .flatMap((o) => o.split('\0'))
+        .map((f) => f.replace(/^\n+/, ''))
+        .filter(Boolean),
+    ),
+  ];
+  if (touched.some((f) => CI_FILES.test(f))) return { why: 'workflow files' };
+  // A submodule's commit, new or moved since the start: none of the checks reads what it holds. A person looks.
+  if (gitlinksMoved(git, p.commit, tip)) return { why: 'submodule' };
   // Any other config the run committed, or left in its folder, waits for a person, named on its row (the lead's call
   // on #669).
   const tree = git('ls-tree', '-r', '-z', '--full-tree', tip);
@@ -5355,7 +5575,7 @@ export function openPull(jobId, rec, title, run = spawnSync) {
   // Links the tip holds: one added or changed since the base holds the push whatever its name, since the walk only
   // compares the disk with the tip (the review of the link fix). In-tree links are inlinks' second line.
   const tipLinks = new Set(tipEntries.filter((m) => m[1] === '120000').map((m) => m[3]));
-  const staged = stagedIn(join(realOf(rec.path), '.git', 'worktrees', basename(p.wt)), run);
+  const staged = stagedIn(join(realOf(rec.path), '.git', 'worktrees', basename(p.wt)), run, own);
   if (!staged) return { why: 'worktree' };
   const onDisk = heldOnDisk(p.wt, tipFiles, tip.length === 64 ? 'sha256' : 'sha1', (dirs) =>
     ignoredByBase(
@@ -5393,10 +5613,7 @@ export function openPull(jobId, rec, title, run = spawnSync) {
   }
   const held = [
     ...new Set([
-      ...String(changed.stdout)
-        .split('\0')
-        .filter(Boolean)
-        .filter((f) => tipLinks.has(f) || DOT_HELD(f) || namedLater(f)),
+      ...touched.filter((f) => tipLinks.has(f) || DOT_HELD(f) || namedLater(f)),
       ...onDisk.filter((f) => !light.has(f)),
       ...stagedHeld,
     ]),
@@ -5426,9 +5643,18 @@ export function openPull(jobId, rec, title, run = spawnSync) {
   if (priv === 'public') return { why: 'public repo' };
   if (priv === 'internal') return { why: 'internal repo' };
   if (priv !== 'private') return { why: 'visibility unread' };
-  const url = `https://github.com/${remote[1]}/${remote[2]}.git`;
   // No force: a branch someone moved since is never written over.
-  const pushed = git('push', '--no-verify', '--porcelain', url, `${tip}:refs/heads/${branch}`);
+  // Only that tip, from this runner's own copy, read as an object: never a tag (whatever push.followTags says) or a
+  // submodule's commits along with it.
+  const pushed = git(
+    'push',
+    '--no-verify',
+    '--porcelain',
+    '--no-follow-tags',
+    '--no-recurse-submodules',
+    url,
+    `${tip}^{commit}:refs/heads/${branch}`,
+  );
   if (pushed.status !== 0) return { why: 'push' };
   if (rec.pr)
     return {
@@ -5597,30 +5823,94 @@ export function knownSecrets(repoPath, home = homedir()) {
   return [...out];
 }
 /**
- * Whether what a run added or changed since its start holds a secret's shape or a known secret's bytes (knownSecrets),
- * blob by blob as committed at its tip. One that can't be read counts as holding one.
+ * Whether what a run's push sends holds a secret's shape or a known secret's bytes (knownSecrets): every blob new in any
+ * commit from its start to its tip, and every commit's message. One that can't be read counts as holding one.
  */
 export function secretShaped(git, from, tip, repoPath) {
-  // Every blob the tip holds that the start didn't, by its id: renamed, copied or moved files are never left out.
+  // Every blob the push sends that the start didn't hold, in every commit from the start to the tip, by its id: a secret
+  // committed and taken out again within the run still goes with the push (the lead's condition, 22 Dec 2026), and
+  // renamed, copied or moved files are never left out. And every commit's message.
+  const trees = [];
   const blobs = (c) => {
+    const t = git('ls-tree', '-r', '-z', '--full-tree', c);
+    if (t.status !== 0) return null;
+    // Its names too: a file named after a secret goes with the push as surely as its bytes.
+    trees.push(String(t.stdout));
+    return String(t.stdout)
+      .split('\0')
+      .map((l) => /^\d{6} blob ([0-9a-f]{40,64})\t/.exec(l)?.[1])
+      .filter(Boolean);
+  };
+  const before = blobs(from);
+  if (!before) return true;
+  // Merges too: a merge's own tree may hold what none of its parents did.
+  const list = git('rev-list', `${from}..${tip}`);
+  if (list.status !== 0) return true;
+  const commits = String(list.stdout)
+    .split('\n')
+    .filter((c) => /^[0-9a-f]{40,64}$/.test(c));
+  // Nothing to send holds nothing; more than a run makes is read as a secret held, rather than a check cut short.
+  if (!commits.length) return false;
+  if (commits.length > 500) return true;
+  const had = new Set(before);
+  const sent = new Set();
+  for (const c of commits) {
+    const b = blobs(c);
+    if (!b) return true;
+    for (const id of b) if (!had.has(id)) sent.add(id);
+  }
+  const known = knownSecrets(repoPath);
+  const holds = (raw) => SECRET_SHAPES.test(raw) || known.some((k) => raw.includes(k));
+  for (const id of sent) {
+    const blob = git('cat-file', 'blob', id);
+    if (blob.status !== 0) return true;
+    if (holds(String(blob.stdout ?? ''))) return true;
+  }
+  // Only the lines the start didn't hold: a file there before the run, whatever its name, holds nothing.
+  const was = new Set((trees[0] ?? '').split('\0'));
+  if (
+    trees.slice(1).some((t) =>
+      holds(
+        t
+          .split('\0')
+          .filter((l) => !was.has(l))
+          .join('\0'),
+      ),
+    )
+  )
+    return true;
+  // Each commit whole as git keeps it: its message, author, committer, signature, mergetag and any other header.
+  for (const c of commits) {
+    const raw = git('cat-file', 'commit', c);
+    if (raw.status !== 0 || holds(String(raw.stdout ?? ''))) return true;
+  }
+  return false;
+}
+/**
+ * Whether any commit from the start to the tip holds a submodule's commit (a gitlink) the start didn't, at that path:
+ * none of the checks reads what such a commit holds, so a person pushes it (the lead's condition, 22 Dec 2026).
+ * Unreadable reads as moved.
+ */
+export function gitlinksMoved(git, from, tip) {
+  const links = (c) => {
     const t = git('ls-tree', '-r', '-z', '--full-tree', c);
     return t.status !== 0
       ? null
       : String(t.stdout)
           .split('\0')
-          .map((l) => /^\d{6} blob ([0-9a-f]{40,64})\t/.exec(l)?.[1])
-          .filter(Boolean);
+          .map((l) => /^160000 commit ([0-9a-f]{40,64})\t(.+)$/s.exec(l))
+          .filter(Boolean)
+          .map((m) => `${m[2]}\0${m[1]}`);
   };
-  const before = blobs(from);
-  const after = blobs(tip);
-  if (!before || !after) return true;
-  const had = new Set(before);
-  const known = knownSecrets(repoPath);
-  for (const id of new Set(after.filter((b) => !had.has(b)))) {
-    const blob = git('cat-file', 'blob', id);
-    if (blob.status !== 0) return true;
-    const raw = String(blob.stdout ?? '');
-    if (SECRET_SHAPES.test(raw) || known.some((k) => raw.includes(k))) return true;
+  const had = links(from);
+  const list = git('rev-list', `${from}..${tip}`);
+  if (!had || list.status !== 0) return true;
+  const was = new Set(had);
+  for (const c of String(list.stdout)
+    .split('\n')
+    .filter((x) => /^[0-9a-f]{40,64}$/.test(x))) {
+    const l = links(c);
+    if (!l || l.some((x) => !was.has(x))) return true;
   }
   return false;
 }
@@ -5642,7 +5932,19 @@ async function pushAndOpen(jobId) {
         : `${rec.ref}`;
     // A Codex run's changes are committed here first (Codex can't), then pushed as a strong run's are (its settings were
     // checked before this: codexSettingsBack).
-    const made = rec.agent === 'codex' ? commitRun(rec, printable(title)) : null;
+    // A process the run left running may still write its folder and its git: it changes nothing pushed, since openPull
+    // fetches the branch's tip once into this runner's own repo and checks and pushes only that. A Codex run's commit
+    // is the exception: this computer's git makes it from the live folder, which on a Mac a process left inside
+    // Codex's wall can still change between git's check and its read (a link flipped out would commit the person's
+    // own files). So on a Mac it is neither committed nor pushed here: its work stays in its folder for a person (the
+    // lead's call, 22 Dec 2026). On Linux the wall's own process ids end with Codex (bwrap --unshare-pid,
+    // --die-with-parent), so nothing it started is left to write.
+    const made =
+      rec.agent !== 'codex'
+        ? null
+        : codexPlatform() === 'darwin'
+          ? { why: 'codex on a mac' }
+          : commitRun(rec, printable(title));
     if (made?.branch) startedKeep(jobId, { committed: true });
     const out = made?.why ? made : openPull(jobId, started()[jobId] ?? rec, printable(title));
     log({
@@ -5865,6 +6167,9 @@ function codexSettingsBack(job, rec) {
 function tidyCodex(rec, run = spawnSync) {
   const p = rec?.push;
   if (!p?.wt || !existsSync(p.wt)) return;
+  // On a Mac a process left inside Codex's wall may still be changing the folder: no git removes it from here (a link
+  // swapped in would have git delete the person's own files). It stays for the person (the read's M2).
+  if (codexPlatform() === 'darwin') return;
   // What could point git elsewhere changed (codexGitSum, the repo's config): no git touches the run's folder at all, and
   // it stays where its line says.
   if (codexGitSum(rec.path, p.wt) !== p.files || gitConfigSum(rec.path) !== p.config) return;
