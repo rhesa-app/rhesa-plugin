@@ -4700,6 +4700,30 @@ export function startJob(job, repo, said = {}) {
   return short;
 }
 
+/**
+ * Whether Claude Code's listing is the session of this Mac's record: its short id, and its name as the Start gave it,
+ * or, for one this Mac resumed, the id Claude Code printed for that resume (`resumed`), whatever the session titled
+ * itself since (R-616 on the founder's Mac, 23 Dec 2026: "r-616 repeat word test", and Stop was refused).
+ */
+const ownListing = (s, rec) =>
+  !!s &&
+  typeof rec?.short === 'string' &&
+  s.id === rec.short &&
+  (s.name === `rhesa ${rec.ref}` || rec.resumed === rec.short);
+/**
+ * The request a listed session works on: its name as a Start gives it, or, for one this Mac resumed under that id, its
+ * record's (ownListing). Null for any other session.
+ */
+const refOfListing = (s, repoPath) => {
+  const named = /^rhesa (R-\d{3,9})$/.exec(s?.name ?? '')?.[1];
+  if (named) return named;
+  if (typeof s?.id !== 'string') return null;
+  const rec = Object.values(started()).find(
+    (r) => r?.path === repoPath && typeof r.resumed === 'string' && r.resumed === r.short && r.short === s.id,
+  );
+  return typeof rec?.ref === 'string' && /^R-\d{3,9}$/.test(rec.ref) ? rec.ref : null;
+};
+
 /** Ends a session this Mac started: `claude stop` with the short id from its own record, never one Rhesa sent. */
 export function stopJob(jobId) {
   const rec = started()[jobId];
@@ -4720,7 +4744,7 @@ export function stopJob(jobId) {
     throw Error('not running');
   }
   const s = Array.isArray(list) ? list.find((x) => x?.id === short) : null;
-  if (!s || s.name !== `rhesa ${rec.ref}`) throw Error('not started here');
+  if (!ownListing(s, rec)) throw Error('not started here');
   if (s.state !== 'working' && s.state !== 'blocked') throw Error('not running');
   // Blocked with its process gone (Claude Code stopped it after an hour idle), and no other listing of that same
   // conversation running: nothing runs to stop, and `claude stop` refuses one ("couldn't confirm … was stopped"). It is
@@ -4770,7 +4794,7 @@ export function restartJob(r, repo) {
     throw Error('not listed');
   }
   const s = Array.isArray(list) ? list.find((x) => x?.id === short) : null;
-  if (!s || s.name !== `rhesa ${rec.ref}`) throw Error('not started here');
+  if (!ownListing(s, rec)) throw Error('not started here');
   // Going, or waiting on a live prompt here (Claude Code names one in `waitingFor`, while its process waits): never
   // resumed beside it. Blocked with nothing open is a run that ended its turn on its own question, its process stopped
   // after an hour away (Claude Code's agent view): resumed, as a clean end is (21 Dec 2026).
@@ -4846,6 +4870,8 @@ export function restartJob(r, repo) {
   // The old cache went before the resume; the new one goes with the run's end (report).
   startedKeep(r.job, {
     short: next,
+    // The id Claude Code printed for this resume: the session is this run's by that, whatever it calls itself after.
+    ...(next !== short ? { resumed: next } : {}),
     restartedAt: Date.now(),
     restarts: { day: today, n: n + 1 },
     ...(settings && cache ? { cache } : {}),
@@ -4983,8 +5009,7 @@ export const sessionsSeen = (c) => {
         execFileSync(CLAUDE, ['agents', '--json', '--all', '--cwd', repo.path], { encoding: 'utf8' }),
       );
       if (!Array.isArray(list)) return null;
-      for (const s of list)
-        if (/^rhesa R-\d{3,9}$/.test(s?.name ?? '')) all.set(`${repo.path}|${s.id}`, { ...s, repo });
+      for (const s of list) if (refOfListing(s, repo.path)) all.set(`${repo.path}|${s.id}`, { ...s, repo });
     } catch {
       return null;
     }
@@ -6092,7 +6117,7 @@ export async function report(now = Date.now()) {
     // Newest first: a short id seen again names the newest job that got it.
     const mine = Object.entries(started()).sort(([, a], [, b]) => (b?.at ?? 0) - (a?.at ?? 0));
     for (const s of list) {
-      const ref = /^rhesa (R-\d{3,9})$/.exec(s.name ?? '')?.[1];
+      const ref = refOfListing(s, repo.path);
       if (!ref) continue;
       let state = ['working', 'blocked', 'done', 'failed', 'stopped'].includes(s.state) ? s.state : null;
       // Where it works: once the session moved into a worktree of its own, that folder and its branch.
