@@ -4785,8 +4785,28 @@ export function restartJob(r, repo) {
     throw Error('going');
   // Only a clean end: a session stopped by hand (`claude stop`), failed or anything else isn't resumed (#677's read).
   if (s.state !== 'done' && s.state !== 'blocked') throw Error('not a clean end');
-  const wt = join(realOf(repo.path), '.claude', 'worktrees', worktreeOf({ ref: r.ref, id: r.job }));
-  if (typeof s.cwd !== 'string' || !existsSync(wt) || !existsSync(s.cwd) || realOf(s.cwd) !== realOf(wt))
+  // Its worktree by this computer's own record of the job it started (its short id, the name its Start gave the
+  // worktree), never by where Claude Code lists the session: a background session's `cwd` is the folder it was started
+  // from, the repo itself, with no worktree named (0.2.84 on the founder's Mac, 22 Dec 2026). That folder still there,
+  // a real folder of this repo's worktrees, and still on its own branch; the listing in the repo or that folder.
+  // From this computer's own record (its ref and its folder), never the restart's word (the read's Info).
+  const name = worktreeOf({ ref: rec.ref, id: r.job });
+  const root = join(realOf(rec.path ?? repo.path), '.claude', 'worktrees');
+  const wt = join(root, name);
+  let folder = null;
+  try {
+    folder = lstatSync(wt);
+  } catch {}
+  const own = join(realOf(root), name);
+  if (!folder?.isDirectory() || realOf(wt) !== own) throw Error('not in its own worktree');
+  const on = worktreeGit(repo.path, wt, ['rev-parse', '--abbrev-ref', 'HEAD']);
+  if (on.status !== 0 || String(on.stdout).trim() !== `worktree-${name}`)
+    throw Error('not in its own worktree');
+  if (
+    typeof s.cwd !== 'string' ||
+    !existsSync(s.cwd) ||
+    ![realOf(repo.path), realOf(wt)].includes(realOf(s.cwd))
+  )
     throw Error('not in its own worktree');
   if (typeof s.sessionId !== 'string' || !/^[A-Za-z0-9-]{8,64}$/.test(s.sessionId))
     throw Error('no session to resume');
@@ -4803,10 +4823,19 @@ export function restartJob(r, repo) {
           cache,
         });
   if (!settings) dropCache(cache);
+  // Its old cache goes before it resumes, never after: a folder the run could still write is no place to start in.
+  dropCache(rec.cache);
+  // Checked again right before it resumes, and resumed by its real path: a link put in its place meanwhile (by a process
+  // the run left) is never where it starts (the read's L1).
+  let still = null;
+  try {
+    still = lstatSync(wt);
+  } catch {}
+  if (!still?.isDirectory() || realOf(wt) !== own) throw Error('not in its own worktree');
   const out = spawnSync(
     CLAUDE,
     ['--bg', '--resume', s.sessionId, ...modeFlags({ id: r.job, mode: rec.mode }, settings), r.text],
-    { cwd: wt, encoding: 'utf8' },
+    { cwd: own, encoding: 'utf8' },
   );
   if (out.status !== 0) throw Error(printable(out.stderr || 'claude didn’t resume').slice(0, 120));
   // Its id only in Claude Code's own "backgrounded ·" form; anything else keeps the one it had (#677's read, L2).
@@ -4814,8 +4843,7 @@ export function restartJob(r, repo) {
   const today = new Date().toISOString().slice(0, 10);
   const n = rec.restarts?.day === today ? rec.restarts.n : 0;
   // Merged into its record (startedKeep): the mode and any Stop it holds stay as they were.
-  // The old cache goes now; the new one, with the run's end (report).
-  if (settings && cache) dropCache(rec.cache);
+  // The old cache went before the resume; the new one goes with the run's end (report).
   startedKeep(r.job, {
     short: next,
     restartedAt: Date.now(),
@@ -5674,6 +5702,27 @@ export function openPull(jobId, rec, title, run = spawnSync) {
   if (priv === 'internal') return { why: 'internal repo' };
   if (priv !== 'private') return { why: 'visibility unread' };
   // No force: a branch someone moved since is never written over.
+  // A run continued after its pull request opened: pushed again only if its branch moved, and only into a pull request
+  // that is still open. A closed or merged one's branch is never made again (a person may have deleted it).
+  if (rec.pr) {
+    if (rec.pushed === tip) return { pr: rec.pr, url: rec.prUrl ?? null, tip, same: true };
+    const st = run(
+      GH,
+      [
+        'pr',
+        'view',
+        String(rec.pr),
+        '--repo',
+        `${remote[1]}/${remote[2]}`,
+        '--json',
+        'state',
+        '--jq',
+        '.state',
+      ],
+      { cwd: homedir(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 60_000 },
+    );
+    if (st.status !== 0 || String(st.stdout ?? '').trim() !== 'OPEN') return { why: 'pull request closed' };
+  }
   // Only that tip, from this runner's own copy, read as an object: never a tag (whatever push.followTags says) or a
   // submodule's commits along with it.
   const pushed = git(
@@ -5690,6 +5739,7 @@ export function openPull(jobId, rec, title, run = spawnSync) {
     return {
       pr: rec.pr,
       url: rec.prUrl ?? null,
+      tip,
       ...(typeof rec.draft === 'boolean' ? { draft: rec.draft } : {}),
     };
   const msg = git('log', '-1', '--format=%B', tip);
@@ -5723,7 +5773,7 @@ export function openPull(jobId, rec, title, run = spawnSync) {
   );
   const at = /https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/pull\/(\d{1,9})/.exec(String(pr.stdout ?? ''));
   if (pr.status !== 0 || !at) return { why: 'pull request' };
-  if (rec.agent !== 'codex') return { pr: Number(at[1]), url: at[0] };
+  if (rec.agent !== 'codex') return { pr: Number(at[1]), url: at[0], tip };
   // A Codex run's: whether GitHub holds it as a draft, as GitHub says, for What went out.
   const draft = run(GH, ['pr', 'view', at[0], '--json', 'isDraft', '--jq', '.isDraft'], {
     cwd: homedir(),
@@ -5735,6 +5785,7 @@ export function openPull(jobId, rec, title, run = spawnSync) {
   return {
     pr: Number(at[1]),
     url: at[0],
+    tip,
     ...(said === 'true' || said === 'false' ? { draft: said === 'true' } : {}),
   };
 }
@@ -5952,6 +6003,19 @@ async function pushAndOpen(jobId) {
   const rec = started()[jobId];
   // A run stopped here is never pushed, however it ended after (resumed by hand, say): the Stop was the person's word.
   if (!rec?.push || rec.pushing || rec.stoppedAt) return false;
+  // Its pull request opened already: nothing goes again unless the run was continued since (its branch may have moved;
+  // openPull then checks it did, and that its pull request is still open). R-618 was pushed again an hour after its
+  // pull request opened, recreating the branch the founder had deleted (22 Dec 2026).
+  // Rhesa not having taken it yet, it is told again, from the record alone: nothing is pushed for that.
+  if (rec.pr && !(typeof rec.restartedAt === 'number' && rec.restartedAt > (rec.openedAt ?? 0))) {
+    if (rec.prTold) return true;
+    const ok = await tellOpened(jobId, {
+      url: rec.prUrl,
+      ...(typeof rec.draft === 'boolean' ? { draft: rec.draft } : {}),
+    });
+    if (ok) startedKeep(jobId, { prTold: true });
+    return ok;
+  }
   startedKeep(jobId, { pushing: true });
   try {
     const t = await (await api(`/v1/runner/jobs/${encodeURIComponent(jobId)}/title`, {}))
@@ -5979,19 +6043,22 @@ async function pushAndOpen(jobId) {
     if (made?.branch) startedKeep(jobId, { committed: true });
     const out = made?.why ? made : openPull(jobId, started()[jobId] ?? rec, printable(title));
     log({
-      event: out.pr ? 'pull request opened' : 'pull request not opened',
+      event: out.same ? 'pull request kept' : out.pr ? 'pull request opened' : 'pull request not opened',
       job: jobId,
       pr: out.pr,
       url: out.url,
       why: out.why,
     });
+    // Its branch as it went, and when: a later look pushes nothing unless the run was continued and moved it.
     if (out.pr)
       startedKeep(jobId, {
         pr: out.pr,
         prUrl: out.url,
+        openedAt: Date.now(),
+        ...(out.tip ? { pushed: out.tip } : {}),
         ...(typeof out.draft === 'boolean' ? { draft: out.draft } : {}),
       });
-    return await tellOpened(
+    const told = await tellOpened(
       jobId,
       out.pr
         ? { url: out.url, ...(typeof out.draft === 'boolean' ? { draft: out.draft } : {}) }
@@ -5999,6 +6066,8 @@ async function pushAndOpen(jobId) {
           ? { why: out.why, paths: out.paths, n: out.n }
           : { why: out.why },
     );
+    if (out.pr) startedKeep(jobId, { prTold: told });
+    return told;
   } finally {
     startedKeep(jobId, { pushing: false });
   }
