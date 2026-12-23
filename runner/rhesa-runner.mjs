@@ -4886,10 +4886,14 @@ async function restarts(list, pin, now) {
           mode: r.mode,
           signed: !!assertion,
         });
+        const before = started()[r.job]?.short;
         session = restartJob(
           r,
           c.repos.find((x) => x.product === r.product && x.remote === r.repo),
         );
+        // Told only when Claude Code said a new one: Rhesa moves the run's notes to the session under it, so a guess
+        // (its old id kept where none was read) is never told as where it went on (the read's L-M 1).
+        if (session === before) session = null;
       } catch (err) {
         why = printable(err.message ?? err).slice(0, 120);
       }
@@ -6475,6 +6479,8 @@ async function run() {
 export const HOOK_SCRIPT = join(HOME, 'hooks', 'session-hook.mjs');
 /** Where install puts this script, the copy the login item runs. */
 export const RUNNER_SCRIPT = join(HOME, 'runner', 'rhesa-runner.mjs');
+/** The installed agent setup script: Claude Code's Rhesa headers helper and Codex's proxy run it (rhesa-connect.mjs). */
+export const CONNECT_SCRIPT = join(HOME, 'agent', 'rhesa-connect.mjs');
 /**
  * The runner as the person types it, for every message that names a command. Nothing goes on PATH: a stock Mac's PATH
  * (/etc/paths) holds only /usr/local/bin and system folders, the first needs sudo on Apple silicon, and ~/.local/bin
@@ -6629,6 +6635,45 @@ export function refreshInstalled({
     return 'failed';
   }
   log({ event: 'updated', runner: published.runner, hooks: published.hooks });
+  return 'updated';
+}
+
+/**
+ * The installed setup script follows the plugin's own copy, as the runner and the hook do (refreshInstalled): only when
+ * Rhesa says that copy is the one it published (the check-in's `published.connect`, the first 16 of its SHA-256), only
+ * over one already installed (never made where nobody set an agent up), its folder this user's own, written whole and
+ * moved into place. Claude Code's headers helper and Codex's proxy run it, so a fix to them reaches a Mac with the usual
+ * plugin update and no command of the person's (R-616, 23 Dec 2026: the installed one was older than every other part).
+ */
+export function refreshConnect({ published, connectBytes, connect = CONNECT_SCRIPT } = {}) {
+  if (!/^[0-9a-f]{16}$/.test(published?.connect ?? '')) return 'unknown';
+  if (homeRefusal()) return 'refused';
+  if (
+    !Buffer.isBuffer(connectBytes) ||
+    sha256(connectBytes).toString('hex').slice(0, 16) !== published.connect
+  )
+    return 'unpublished';
+  if (!existsSync(connect)) return 'not installed';
+  try {
+    if (readFileSync(connect).equals(connectBytes)) return 'current';
+  } catch {}
+  try {
+    checkFolder(dirname(connect));
+  } catch {
+    return 'refused';
+  }
+  const tmp = `${connect}.${process.pid}.tmp`;
+  try {
+    rmSync(tmp, { force: true });
+    writeFileSync(tmp, connectBytes, { mode: 0o700, flag: 'wx' });
+    renameSync(tmp, connect);
+  } catch {
+    try {
+      rmSync(tmp, { force: true });
+    } catch {}
+    return 'failed';
+  }
+  log({ event: 'updated', connect: published.connect });
   return 'updated';
 }
 

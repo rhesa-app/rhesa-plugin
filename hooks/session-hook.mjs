@@ -53,6 +53,7 @@ import {
   nonceStore,
   pausedRev,
   LOG as RUNNER_LOG,
+  refreshConnect,
   refreshInstalled,
   repoFor,
   serviceStale,
@@ -626,6 +627,16 @@ async function start(input, client) {
         hooksSha: sum.sha,
         hookBytes: sum.files.get(join('hooks', 'session-hook.mjs')),
         runnerBytes: sum.files.get(join('runner', 'rhesa-runner.mjs')),
+      });
+    } catch {}
+  // And the installed setup script (Claude Code's Rhesa headers helper, Codex's proxy), from this plugin's own copy.
+  if (client === undefined && r.published)
+    try {
+      refreshConnect({
+        published: r.published,
+        connectBytes: readFileSync(
+          join(dirname(fileURLToPath(import.meta.url)), '..', 'agent', 'rhesa-connect.mjs'),
+        ),
       });
     } catch {}
   if (!r.hooked) return 0;
