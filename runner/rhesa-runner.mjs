@@ -2123,6 +2123,25 @@ export function openBrowser(
 }
 
 /**
+ * What a newly paired computer says next (R-605): the folders it already takes work in, each with its product; with
+ * none, how to allow one, naming the folder it was paired from when that is a GitHub repo. Never a placeholder for what
+ * this computer already knows.
+ */
+export const pairedNext = (repos, cwd = process.cwd()) => {
+  const mine = (Array.isArray(repos) ? repos : []).filter(
+    (r) => typeof r?.path === 'string' && typeof r?.product === 'string',
+  );
+  const [one] = mine;
+  if (one && mine.length === 1) return `Paired. ${Here} takes work in ${one.path}, for ${one.product}.`;
+  if (mine.length)
+    return `Paired. ${Here} takes work in these folders:\n${mine.map((r) => `  ${r.path}, for ${r.product}`).join('\n')}`;
+  const where = realOf(cwd);
+  // Only a folder that is a repo's own top is named: git is never asked about a folder that isn't one.
+  const repo = existsSync(join(where, '.git')) && remoteOf(where) ? where : null;
+  return `Paired. To take work here, allow a repo’s folder: ${me()} allow ${repo ? shellWord(repo) : '<folder>'}. It asks which Rhesa product it is: the id is on the first line of the product’s page in Rhesa’s Settings.`;
+};
+
+/**
  * Pairs this computer. The fingerprint shown is the one computed here from the key Rhesa sent, never Rhesa's own word
  * for it: if Rhesa's differs, the key isn't the passkey's and nothing is kept. Nothing is kept without `y` either, or,
  * with no terminal to type it in (a server, a container), without `expect`: the fingerprint the person read in Rhesa for
@@ -2253,9 +2272,7 @@ async function waitPaired(start, answer, say, want, browse, loop) {
         kind: 'server',
       });
       log({ event: 'paired', runner: start.id, server: server.fingerprint });
-      say(
-        `Paired. Allow a repo next: ${me()} allow <folder> --product <product id>. The product’s id is on the first line of its page in Rhesa’s Settings.`,
-      );
+      say(pairedNext(config().repos));
       return true;
     }
     const mine = fingerprintOf(r.publicKey);
@@ -2294,9 +2311,7 @@ async function waitPaired(start, answer, say, want, browse, loop) {
       ...(server ? { serverKey: server, requireFaceId: want ? true : r.requireFaceId !== false } : {}),
     });
     log({ event: 'paired', runner: start.id, fingerprint: mine, ...(want ? { expected: true } : {}) });
-    say(
-      `Paired. Allow a repo next: ${me()} allow <folder> --product <product id>. The product’s id is on the first line of its page in Rhesa’s Settings.`,
-    );
+    say(pairedNext(config().repos));
     return true;
   }
   throw Error(`Nobody confirmed the code in 15 minutes. Pair again: ${me()} pair`);
@@ -6964,7 +6979,16 @@ async function main(argv) {
     case 'list':
     case 'status': {
       const k = kept();
-      console.log(k ? `Paired. Pinned passkey: ${k.fingerprint}` : 'Not paired.');
+      // Paired by sign-in alone there is no passkey: Rhesa's own key is what is pinned (R-605: never "undefined").
+      console.log(
+        !k
+          ? 'Not paired.'
+          : k.kind !== 'server' && k.fingerprint
+            ? `Paired. Pinned passkey: ${k.fingerprint}`
+            : k.serverKey?.fingerprint
+              ? `Paired by sign-in, with no passkey. Pinned Rhesa key: ${k.serverKey.fingerprint}`
+              : 'Paired.',
+      );
       console.log(c.paused ? 'Paused. No new jobs start.' : 'Taking jobs.');
       for (const r of c.repos)
         console.log(
