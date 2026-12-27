@@ -912,7 +912,7 @@ const PLUGIN_SOURCE = 'rhesa-app/rhesa-plugin';
  * holds the three equal): the plugin's copies are run only when they hash to these.
  */
 const RUNNER_SHA = 'bbc8c65fe9f2b0f76e511a49fdec965591078542cea6dfade9ec8f8e50d90cc7';
-const HOOK_SHA = '3146cbababbb20ad11d0808b81dfa13bb62f4d33990cdaf16556783394b8a4ba';
+const HOOK_SHA = '00c57708bf537ec5a61bb169cbaa7a4772a94dcafe1e22a44547c9dce160b20f';
 /**
  * Claude Code's CLI from the home folder, never the repo's: a project's own .claude settings can't steer which
  * marketplace it installs from or lists. Null when it failed; `missing` when there is no `claude` on PATH.

@@ -420,7 +420,7 @@ function scrubber(known = [], { remember = false, additions = true } = {}) {
     if (alike && /^[\x00-\x7f]*$/.test(t)) return spans;
     const f = folded(t);
     if (alike && f.text === t && !new RegExp("\\p{M}", "u").test(t)) return spans;
-    for (const x of read(f.text, other, true))
+    for (const x of read(f.text, other, true, f.from))
       spans.push({ ...x, s: f.from[x.s] ?? 0, e: f.to[x.e - 1] ?? t.length });
     return spans;
   };
@@ -448,6 +448,35 @@ function scrubber(known = [], { remember = false, additions = true } = {}) {
     return out;
   };
   const PATHLIKE = /(?<![\p{L}\p{N}:/[])\/[\p{L}\p{N}_~@.%-]+(?:\/[\p{L}\p{N}_~@.%;=,-]*)+/gu;
+  const PATH_AT = new RegExp(PATHLIKE.source, "uy");
+  const quotedIn = (t) => {
+    const q = new Uint8Array(t.length + 1);
+    let open = "";
+    for (let i = 0; i < t.length; i++) {
+      const c = t[i];
+      if (!open && (c === "<" && t[i + 1] === "<" || c === "#" && (i === 0 || /\s/.test(t[i - 1] ?? "")))) {
+        q.fill(1, i);
+        break;
+      }
+      if (open !== "'" && (c === "$" && /['({]/.test(t[i + 1] ?? "") || c === "`")) {
+        q.fill(1, i);
+        break;
+      }
+      if (open === "'") {
+        if (c === "'") open = "";
+        else q[i] = 1;
+      } else if (c === "\\") {
+        q[i] = 1;
+        q[i + 1] = 1;
+        i++;
+      } else if (open === '"') {
+        if (c === '"') open = "";
+        else q[i] = 1;
+      } else if (c === "'" || c === '"') open = c;
+    }
+    return q;
+  };
+  const SHELL_PATH = /(?<![\p{L}\p{N}:/[])\/[\p{L}\p{N}_~@.%-]+(?:\/(?:[\p{L}\p{N}_~@.%=,-]|;(?![\s&|)'"`]|$))*)+/gu;
   const URL_HEAD = /\bhttps?:\/\//gi;
   const urls = (t) => {
     const out = [];
@@ -575,19 +604,40 @@ function scrubber(known = [], { remember = false, additions = true } = {}) {
     });
     return joined(t, out, who, marked);
   };
-  const inText = (t, who, marked) => {
+  const inText = (t, who, marked, shell = false, typed) => {
     const spans = values(t, who, marked);
     for (const { at, url } of urls(t)) {
       const u = /^(https?:\/\/[^/?#]+)([/?#].*)?$/i.exec(url);
       if (u?.[2]) segments(u[2], at + (u[1]?.length ?? 0), false, spans);
     }
-    for (const m of t.matchAll(PATHLIKE)) segments(m[0], m.index ?? 0, true, spans);
+    if (!shell) for (const m of t.matchAll(PATHLIKE)) segments(m[0], m.index ?? 0, true, spans);
+    else {
+      const q = quotedIn(t);
+      if (typed) {
+        for (let k = 0; k < t.length; k++) if (t[k] === ";" && !typed(k)) q[k] = 1;
+      }
+      for (const m of t.matchAll(SHELL_PATH)) {
+        const at = m.index ?? 0;
+        let p = m[0];
+        if (t[at + p.length] === ";" && q[at + p.length]) {
+          PATH_AT.lastIndex = at;
+          p = PATH_AT.exec(t)?.[0] ?? p;
+        }
+        segments(p, at, true, spans);
+      }
+    }
     for (const re of HOMES) all(re, t, "name", LAST, spans);
     return spans;
   };
-  const text = (s) => {
+  const text = (s, shell = false) => {
     const t = normalise(s);
-    return scrub(t, both(t, inText));
+    return scrub(
+      t,
+      both(
+        t,
+        (x, who, marked, from) => inText(x, who, marked, shell, from && ((k) => t[from[k] ?? -1] === ";"))
+      )
+    );
   };
   const path = (p) => {
     const t = normalise(p);

@@ -1301,6 +1301,12 @@ const sureAt = (shell, l, at) =>
   !shell.dotdot &&
   shell.rows.every(quotesClosed) &&
   !SHELL_UNSURE.test(`${shell.rows.join('\n')}\n${l.slice(0, at)}`);
+/**
+ * Whether a command row starts where the shell's reading is certain: every row before it closes the quotes it opened (a
+ * comment's apostrophe counts as one: refused, never guessed) and none holds what changes how what follows reads (a
+ * here-document, a backslash, $'…', $(…), ${…}, a backtick). Anything else: the row reads as it did before.
+ */
+const sureStart = (shell) => shell.rows.every(quotesClosed) && !SHELL_UNSURE.test(shell.rows.join('\n'));
 /** Whether a match at `at` starts its own path: a quote just before it must open one, never close one. */
 const startsPath = (l, at) => {
   const before = l[at - 1];
@@ -1582,7 +1588,10 @@ function shownLine(l, s, where, typed = false, shell = null, labelled = true) {
     pos = x.e;
   });
   masked += l.slice(pos);
-  const out = s.plain(s.text(masked));
+  // A command's own separators end a path there ("…/runs; for"): kept as written, never read as a folder's name. Only
+  // on a row that starts where the shell's reading is certain (sureStart); inside the row, the scrubber stops at a
+  // quote, a here-document or a comment.
+  const out = s.plain(s.text(masked, !!shell && sureStart(shell)));
   const marks = [];
   const labels = new Set();
   let text = '';
@@ -2059,6 +2068,33 @@ async function taken(input) {
 }
 
 /**
+ * Which of the session's helpers asks, so the card can name it by the label Rhesa already holds for it: its row key
+ * (event.mjs subOf, the opaque id its events carry), never Claude Code's own `agent_id`. Only while this Mac reads this
+ * session (its own stop lifted, the folder not left out, Rhesa last said it reads it), as the helpers' names leave
+ * (Rhesa's privacy rule for session reading), and only once reading.jsonl has it, as the names are logged: its session, the id's hash and length.
+ * An id, never a name; anything unknown, none. `r`: the runner, for tests.
+ */
+export async function helperFor(input, r) {
+  if (!agentOf(input)) return null;
+  try {
+    const { subOf } = await import('./event.mjs');
+    const id = subOf(input.session_id, input.agent_id);
+    if (!AGENT_KEY.test(id)) return null;
+    const run = r ?? (await import('../runner/rhesa-runner.mjs'));
+    if (run.readingStopped() || run.readingLeftOut(input.cwd) || !run.readingSeen(input.session_id))
+      return null;
+    run.readingLog({
+      event: 'prompt_agent',
+      session: shortOf(input.session_id),
+      sha256: createHash('sha256').update(id).digest('hex'),
+      chars: id.length,
+    });
+    return id;
+  } catch {
+    return null;
+  }
+}
+/**
  * PermissionRequest: the prompt goes to Rhesa, scrubbed, and the person who paired this computer answers it on Today.
  * Allow once only signed over exactly this call (allowRefusal: their passkey, or Rhesa's pinned key where Face ID
  * isn't required); Deny as it comes. Nothing
@@ -2099,6 +2135,7 @@ async function permission(input) {
     hash,
     words,
   };
+  const helper = await helperFor(input);
   let id;
   try {
     const r = await api(pin, '/v1/runner/hook/prompt', {
@@ -2116,6 +2153,7 @@ async function permission(input) {
         labels,
         why,
         marks,
+        ...(helper ? { agent: helper } : {}),
       }),
     });
     // Only this run's own prompt: its id is a fresh random one this hook made, and an Allow is signed over it. An id
