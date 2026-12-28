@@ -23,6 +23,7 @@ import {
   existsSync,
   constants as fsc,
   fstatSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -181,6 +182,8 @@ const toolOf = (name, real) =>
   TESTING ? (process.env[`RHESA_${name.toUpperCase().replace('-', '_')}`] ?? `/nonexistent/${name}`) : real;
 const openOf = () => toolOf('open', '/usr/bin/open');
 const launchctlOf = () => toolOf('launchctl', '/bin/launchctl');
+/** macOS's own script runner: a stock Mac's one way to call clonefile(2) on a folder (cloneRun). */
+const osascriptOf = () => toolOf('osascript', '/usr/bin/osascript');
 const systemdRunOf = () => toolOf('systemd-run', 'systemd-run');
 const lsregisterOf = () =>
   toolOf(
@@ -4334,8 +4337,13 @@ const codexEnv = () =>
  * in the repo's checkout outside `.git` (a run's try); a listing of Codex's folder; a connection to a listener on
  * 127.0.0.1 (nothing leaves the computer); the Keychain (`security list-keychains` fails; a lookup of an item nobody
  * has can't start its search: `SecKeychainSearchCreateFromAttributes`, tried 19 Dec 2026, never a plain "not found").
- * And a file made in the run's folder for the try is read word for word. `ok`, `old` (Codex refuses a flag the try
- * needs: too old), or `wall`. Each spawn is bounded by `deadline`.
+ * And a file made in the run's folder for the try is read word for word. No second name (a hard link) for a file
+ * outside, one it may read (granted to these tries alone) or one it may not, and no clone of the one it may not: the
+ * copy a Mac run's commit is made from can't show a hard link (cloneRun), so the wall must refuse it (R-638). Asked by
+ * the system calls themselves (CALLS), after both are shown to work inside, so each refusal is the wall's answer to
+ * that call. Not tried where the runner's folder is on another disk than the run's: no link crosses disks, and that
+ * commit is held. `ok`, `old` (Codex refuses a flag the try needs: too old), `perl` (none here to ask with), or `wall`. Each spawn is bounded by
+ * `deadline`.
  */
 export function profileHolds(name, overrides, wt, run = spawnSync, o = {}) {
   const deadline = o.deadline ?? Date.now() + 60_000;
@@ -4391,6 +4399,33 @@ export function profileHolds(name, overrides, wt, run = spawnSync, o = {}) {
     if (!denied(go('/usr/bin/touch', '-c', gitfile), gitfile)) return 'wall';
     if (o.repoFile && !denied(go('/usr/bin/head', '-c', '1', o.repoFile), o.repoFile)) return 'wall';
     if (existsSync(codexAt) && !denied(go('/bin/ls', codexAt), codexAt)) return 'wall';
+    if (statSync(out).dev === statSync(wt).dev) {
+      if (!isFile(perlOf())) return 'perl';
+      const named = `${inside}-link`;
+      // Shown to work outside the wall first.
+      linkSync(canary, named);
+      rmSync(named);
+      const mayRead = join(out, 'may read');
+      writeFileSync(mayRead, 'x\n', { mode: 0o600 });
+      const granted = overrides.map((x) =>
+        x.replace('.filesystem={', `.filesystem={"${mayRead}"="read", "${PERL_LIB}"="read", `),
+      );
+      // What the call itself said inside, and whether the file is there after: `made`, or the system's own number.
+      const call = (how, from) => {
+        const r = sandboxed(granted, [perlOf(), '-e', CALLS, how, from, named]);
+        const made = existsSync(named);
+        rmSync(named, { force: true });
+        return r.error || made !== (r.status === 0) ? 'unclear' : String(r.stdout ?? '').trim();
+      };
+      if (call('link', inside) !== 'made' || call('clone', mayRead) !== 'made') return 'wall';
+      // 1: EPERM, "Operation not permitted".
+      for (const [how, from] of [
+        ['link', mayRead],
+        ['link', canary],
+        ['clone', canary],
+      ])
+        if (call(how, from) !== 'refused 1') return 'wall';
+    }
     const list = go('/usr/bin/security', 'list-keychains');
     if (list.error || list.status === 0 || /keychain/i.test(String(list.stdout ?? ''))) return 'wall';
     const look = go(
@@ -4447,6 +4482,15 @@ export function profileHolds(name, overrides, wt, run = spawnSync, o = {}) {
     if (out) rmSync(out, { recursive: true, force: true });
   }
 }
+/**
+ * link(2) and clonefileat(2) by their numbers, nothing looked up first (`ln` and `cp -c` read the file's facts before
+ * they ask, so a wall that only hid those would pass). By macOS's own perl: osascript has no JavaScript inside the wall.
+ * Perl reads its library there, granted to these tries alone. A Mac without perl can't show its wall holds: no Codex (`perl`).
+ */
+const perlOf = () => toolOf('perl', '/usr/bin/perl');
+const PERL_LIB = '/System/Library/Perl';
+const CALLS =
+  "my ($how, $from, $to) = @ARGV; my $r = $how eq 'link' ? syscall(9, $from, $to) : syscall(462, -2, $from, -2, $to, 9); print $r == 0 ? 'made' : 'refused ' . ($! + 0); exit($r == 0 ? 0 : 1);";
 /** The names a try leaves behind if it's cut short: swept when the runner starts (65), and never committed. */
 const WALL_TRY = '.rhesa-wall-try-';
 const CANARY_TRY = 'codex canary-';
@@ -4495,9 +4539,14 @@ const codexKey = (run) => {
   } catch {}
   return `${path}|${mtime}|${codexReady(run)}`;
 };
+/** Whether git here takes --attr-source (2.41 on), which a Mac run's commit needs (commitCopy): said before a run. */
+const takesAttrSource = (run) =>
+  run('git', ['--attr-source=HEAD', 'version'], { cwd: homedir(), stdio: 'ignore', timeout: 10_000 })
+    .status === 0;
 /**
  * A Mac's look: whether Codex's profile walls commands here, and its features go off, tried in folders of its own
- * within 30 seconds in all; `ok`, `old` or `wall`, kept 10 minutes for the same Codex.
+ * within 30 seconds in all; `ok`, `old`, `wall`, `perl` or `git` (too old to commit a Mac run with), kept 10 minutes
+ * for the same Codex.
  */
 export function macProfileHolds(run = spawnSync, now = Date.now()) {
   const key = codexKey(run);
@@ -4512,7 +4561,9 @@ export function macProfileHolds(run = spawnSync, now = Date.now()) {
     const name = codexRunName();
     // A look's bound, in all (a test's own runner may make it shorter).
     const deadline = Date.now() + ((TESTING && Number(process.env.RHESA_LOOK_MS)) || 30_000);
-    const held = profileHolds(name, codexOverrides(name) ?? [], tmp, run, { deadline });
+    const held = takesAttrSource(run)
+      ? profileHolds(name, codexOverrides(name) ?? [], tmp, run, { deadline })
+      : 'git';
     said = held === 'ok' ? codexFeaturesOff(run, deadline) : held;
   } catch {
     said = 'wall';
@@ -4674,7 +4725,7 @@ export function codexRhesa(run = spawnSync) {
  * Codex only where it can start, and its card says the one true reason where it can't: `ok`; `none` (not installed);
  * `wall` (no read wall holds here); `mcp` (Codex hasn't Rhesa's MCP); `mode` (that repo's mode on this computer asks);
  * `submodule` (its default branch holds one: git in a run's folder would run what the run left in it, R-638); `unread`
- * (git didn't say whether it does: the next look asks again).
+ * (git didn't say whether it does: the next look asks again); on a Mac, `git` (older than 2.41) and `perl` (none).
  */
 export function codexStates(c, run = spawnSync, platform = codexPlatform()) {
   // Codex there at all, then a CODEX_HOME it can give (codexHomeOk) and a wall that holds: on a Mac, not before the
@@ -4846,7 +4897,7 @@ export function startCodex(
       ? profileHolds(name, overrides, made.wt, run, { deadline, repoFile, untried })
       : 'wall';
     const off = held === 'ok' ? codexFeaturesOff(run, deadline) : held;
-    if (off !== 'ok') throw refuse(off === 'old' ? CODEX_NOT.none : CODEX_NOT.wall);
+    if (off !== 'ok') throw refuse(CODEX_NOT[off] ?? CODEX_NOT.none);
   }
   // Codex's own settings as they are before the run, summed and copied to this runner's own folder (beyond the wall).
   const codexSum = codexSettingsSum();
@@ -5008,6 +5059,8 @@ const CODEX_NOT = {
   submodule: 'the repo has a git submodule',
   submoduleOnly: 'the repo has a git submodule, and Claude Code isn’t here',
   unread: 'git couldn’t read the repo',
+  git: 'git on this computer is older than 2.41',
+  perl: 'perl isn’t on this computer',
   applied: 'Codex didn’t say it applied Rhesa’s wall, so it was stopped and nothing of it is kept',
 };
 
@@ -5908,38 +5961,13 @@ export function gitConfigSum(repoPath, run = spawnSync) {
   return sha256(Buffer.concat([own, Buffer.from('\0'), out, Buffer.from('\0'), ...bytes])).toString('hex');
 }
 /**
- * Pushes a strong run's own branch and opens its pull request, outside the sandbox, with this computer's own git and
- * gh sign-in, never the agent's (the lead's call on #669, 25 Nov 2026). Only `worktree-<name>`, to the product's own
- * remote as this computer's allow-list names it (never the repo's config), with fixed arguments, no hooks, no force;
- * only when the repo's git config is what it was at the start and the branch grew from the commit it started on. The
- * pull request's title is the request's, as Rhesa gives it; its body the run's last commit message, said to be the
- * agent's. Returns { pr, url } or { why }.
+ * A run's branch, fetched into this runner's own repo for its product's remote, every object checked on the way in:
+ * git against that repo (`git`), where it is (`own`), the branch's ref there (`key`) and the remote's address;
+ * or { why }. For openPull's checks and push, and for a Mac Codex run's commit (commitCopy).
  */
-export function openPull(jobId, rec, title, run = spawnSync) {
-  const p = rec?.push;
-  const remote = /^github\.com\/([A-Za-z0-9_.-]{1,100})\/([A-Za-z0-9_.-]{1,100})$/.exec(
-    String(p?.remote ?? ''),
-  );
-  if (!p || !remote || typeof p.wt !== 'string' || !/^[0-9a-f]{40,64}$/.test(String(p.commit)))
-    return { why: 'record' };
+function fetchRun(rec, remote, branch, run = spawnSync) {
+  const p = rec.push;
   if (!BASE.test(String(p.base ?? '')) || String(p.base).includes('..')) return { why: 'record' };
-  const branch = `worktree-${basename(p.wt)}`;
-  // Never the base, and for a Codex run only the product's connected repo its signed job named (step 5).
-  if (branch === p.base) return { why: 'branch' };
-  if (rec.agent === 'codex' && rec.repo !== p.remote) return { why: 'remote' };
-  // A Claude Code run's push rests on its Bash sandbox keeping the run out of this runner's folder: only where this
-  // computer's probe saw that write refused (sandboxSafe). A Codex run (Linux only, by here) rests on its own wall.
-  if (rec.agent !== 'codex') {
-    const probe = config().sandboxProbe;
-    if (
-      probe?.safe !== true ||
-      probe.push !== true ||
-      !provenLaunch(probe.launch) ||
-      !p.probe ||
-      probe.version !== p.probe
-    )
-      return { why: 'sandbox unproven' };
-  }
   // The one credential: gh's own, named here (gh opens the pull request too); a gh path a shell can't take as it is
   // reads as no gh.
   if (/['\p{Cc}]/u.test(GH)) return { why: 'no gh' };
@@ -6035,7 +6063,43 @@ export function openPull(jobId, rec, title, run = spawnSync) {
     join(realOf(rec.path), '.git'),
     `+refs/heads/${branch}:${key}`,
   );
-  if (fetched.status !== 0) return { why: 'fetch' };
+  return fetched.status === 0 ? { git, own, key, url } : { why: 'fetch' };
+}
+/**
+ * Pushes a strong run's own branch and opens its pull request, outside the sandbox, with this computer's own git and
+ * gh sign-in, never the agent's (the lead's call on #669, 25 Nov 2026). Only `worktree-<name>`, to the product's own
+ * remote as this computer's allow-list names it (never the repo's config), with fixed arguments, no hooks, no force;
+ * only when the repo's git config is what it was at the start and the branch grew from the commit it started on. The
+ * pull request's title is the request's, as Rhesa gives it; its body the run's last commit message, said to be the
+ * agent's. Returns { pr, url } or { why }.
+ */
+export function openPull(jobId, rec, title, run = spawnSync, disk = rec?.push?.wt) {
+  const p = rec?.push;
+  const remote = /^github\.com\/([A-Za-z0-9_.-]{1,100})\/([A-Za-z0-9_.-]{1,100})$/.exec(
+    String(p?.remote ?? ''),
+  );
+  if (!p || !remote || typeof p.wt !== 'string' || !/^[0-9a-f]{40,64}$/.test(String(p.commit)))
+    return { why: 'record' };
+  const branch = `worktree-${basename(p.wt)}`;
+  // Never the base, and for a Codex run only the product's connected repo its signed job named (step 5).
+  if (branch === p.base) return { why: 'branch' };
+  if (rec.agent === 'codex' && rec.repo !== p.remote) return { why: 'remote' };
+  // A Claude Code run's push rests on its Bash sandbox keeping the run out of this runner's folder: only where this
+  // computer's probe saw that write refused (sandboxSafe). A Codex run rests on its own wall.
+  if (rec.agent !== 'codex') {
+    const probe = config().sandboxProbe;
+    if (
+      probe?.safe !== true ||
+      probe.push !== true ||
+      !provenLaunch(probe.launch) ||
+      !p.probe ||
+      probe.version !== p.probe
+    )
+      return { why: 'sandbox unproven' };
+  }
+  const mine = fetchRun(rec, remote, branch, run);
+  if (mine.why) return mine;
+  const { git, own, key, url } = mine;
   const head = git('rev-parse', '--verify', '-q', `${key}^{commit}`);
   const tip = head.status === 0 ? String(head.stdout).trim() : '';
   if (!/^[0-9a-f]{40,64}$/.test(tip)) return { why: 'no branch' };
@@ -6081,7 +6145,7 @@ export function openPull(jobId, rec, title, run = spawnSync) {
   const tipLinks = new Set(tipEntries.filter((m) => m[1] === '120000').map((m) => m[3]));
   const staged = stagedIn(join(realOf(rec.path), '.git', 'worktrees', basename(p.wt)), run, own);
   if (!staged) return { why: 'worktree' };
-  const onDisk = heldOnDisk(p.wt, tipFiles, tip.length === 64 ? 'sha256' : 'sha1', (dirs) =>
+  const onDisk = heldOnDisk(disk, tipFiles, tip.length === 64 ? 'sha256' : 'sha1', (dirs) =>
     ignoredByBase(
       git,
       p.commit,
@@ -6475,23 +6539,28 @@ async function pushAndOpen(jobId) {
     // checked before this: codexSettingsBack).
     // A process the run left running may still write its folder and its git: it changes nothing pushed, since openPull
     // fetches the branch's tip once into this runner's own repo and checks and pushes only that. A Codex run's commit
-    // is the exception: this computer's git makes it from the live folder, which on a Mac a process left inside
-    // Codex's wall can still change between git's check and its read (a link flipped out would commit the person's
-    // own files). So on a Mac it is neither committed nor pushed here: its work stays in its folder for a person (the
-    // lead's call, 22 Dec 2026). On Linux the wall's own process ids end with Codex (bwrap --unshare-pid,
-    // --die-with-parent), so nothing it started is left to write.
-    const made =
-      rec.agent !== 'codex'
-        ? null
-        : codexPlatform() === 'darwin'
-          ? {
-              why:
-                HELD_UNOPENED[holdsSubmodule((...a) => worktreeGit(rec.path, rec.push.wt, a))] ??
-                'codex on a mac',
-            }
-          : commitRun(rec, printable(title));
-    if (made?.branch) startedKeep(jobId, { committed: true });
-    const out = made?.why ? made : openPull(jobId, started()[jobId] ?? rec, printable(title));
+    // is made of the files themselves: on Linux from the folder, since the wall's own process ids end with Codex (bwrap
+    // --unshare-pid, --die-with-parent); on a Mac, where such a process may go on, from a copy of it (cloneRun), which
+    // openPull's look at the folder reads too.
+    const taken = rec.agent === 'codex' && codexPlatform() === 'darwin' ? await cloneRun(rec) : null;
+    let out;
+    try {
+      // Stopped while the copy was made: nothing of it goes. Its record as it is now is what commitRun checks.
+      const now = started()[jobId];
+      if (!now?.push || now.stoppedAt) return false;
+      const made =
+        rec.agent !== 'codex'
+          ? null
+          : taken?.why
+            ? taken
+            : commitRun(now, printable(title), spawnSync, taken?.copy ?? null);
+      if (made?.branch) startedKeep(jobId, { committed: true });
+      out = made?.why
+        ? { why: made.why }
+        : openPull(jobId, started()[jobId] ?? now, printable(title), spawnSync, taken?.copy);
+    } finally {
+      taken?.clear?.();
+    }
     log({
       event: out.same ? 'pull request kept' : out.pr ? 'pull request opened' : 'pull request not opened',
       job: jobId,
@@ -6747,7 +6816,7 @@ function tidyCodex(rec, run = spawnSync) {
  * repository of its own); only on the run's own branch, never its base. Where it committed already (a look that stopped
  * before telling Rhesa), that commit is the one. Returns { branch } or { why }: each why says the work wasn't committed.
  */
-export function commitRun(rec, title, run = spawnSync) {
+export function commitRun(rec, title, run = spawnSync, copy = null) {
   const p = rec?.push;
   if (!p || typeof p.wt !== 'string' || typeof rec.path !== 'string') return { why: 'no record' };
   // The product's connected repo, as the signed job named it and this computer's list allows (refusal), and no other.
@@ -6776,9 +6845,11 @@ export function commitRun(rec, title, run = spawnSync) {
     ...(userName ? ['-c', `user.name=${userName}`] : []),
     ...(userEmail ? ['-c', `user.email=${userEmail}`] : []),
   ];
+  // What is read of its files: the folder itself on Linux, where nothing of the run is left; on a Mac the copy alone.
+  const tree = copy ?? p.wt;
   const git = (...a) =>
     run('git', [...NO_HOOKS, '-c', 'core.commitGraph=false', '-c', 'user.useConfigOnly=true', ...who, ...a], {
-      cwd: p.wt,
+      cwd: tree,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 120_000,
@@ -6789,7 +6860,7 @@ export function commitRun(rec, title, run = spawnSync) {
         GIT_CONFIG_NOSYSTEM: '1',
         GIT_NO_REPLACE_OBJECTS: '1',
         GIT_DIR: join(realOf(rec.path), '.git', 'worktrees', name),
-        GIT_WORK_TREE: p.wt,
+        GIT_WORK_TREE: tree,
         GIT_CONFIG_GLOBAL: '/dev/null',
       },
     });
@@ -6797,13 +6868,20 @@ export function commitRun(rec, title, run = spawnSync) {
     return { why: 'git moved' };
   // A wall try's own file a crash left there is never committed (65).
   try {
-    for (const n of readdirSync(p.wt)) if (n.startsWith(WALL_TRY)) rmSync(join(p.wt, n), { force: true });
+    for (const n of readdirSync(tree)) if (n.startsWith(WALL_TRY)) rmSync(join(tree, n), { force: true });
   } catch {}
   const head = git('symbolic-ref', '-q', 'HEAD');
   if (head.status !== 0 || String(head.stdout).trim() !== `refs/heads/${branch}`)
     return { why: 'not its branch' };
   const unopened = holdsSubmodule(git);
   if (unopened) return { why: HELD_UNOPENED[unopened] };
+  const words = `${String(title)
+    .replace(/[^\P{Cc}]/gu, ' ')
+    .slice(
+      0,
+      200,
+    )}\n\nWritten by Codex in a run Rhesa started on this computer; committed by Rhesa’s runner.`;
+  if (copy) return commitCopy(rec, { branch, copy, git, words, name: userName, email: userEmail }, run);
   const st = git('status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames');
   if (st.status !== 0) return { why: 'commit failed' };
   const paths = String(st.stdout)
@@ -6830,16 +6908,7 @@ export function commitRun(rec, title, run = spawnSync) {
     } catch {}
   }
   if (git('add', '-A').status !== 0) return { why: 'commit failed' };
-  const words = String(title)
-    .replace(/[^\P{Cc}]/gu, ' ')
-    .slice(0, 200);
-  const c = git(
-    'commit',
-    '--no-verify',
-    '-q',
-    '-m',
-    `${words}\n\nWritten by Codex in a run Rhesa started on this computer; committed by Rhesa’s runner.`,
-  );
+  const c = git('commit', '--no-verify', '-q', '-m', words);
   if (c.status !== 0)
     return {
       why: /tell me who you are|user\.(?:email|name)/i.test(String(c.stderr))
@@ -6849,6 +6918,364 @@ export function commitRun(rec, title, run = spawnSync) {
   return { branch };
 }
 
+/** What a clone may take before its run is held: it can't be stopped (cloneRun). */
+const cloneMs = () => (TESTING && Number(process.env.RHESA_CLONE_MS)) || 60_000;
+/** clonefile(2), its paths as arguments, never in the script. 9: CLONE_NOFOLLOW | CLONE_NOFOLLOW_ANY. */
+const CLONE = `ObjC.bindFunction('clonefile', ['int', ['char *', 'char *', 'unsigned int']]);
+function run(a) { if ($.clonefile(a[0], a[1], 9) !== 0) throw Error('no clone'); return 'cloned'; }`;
+/** Clones not back in time, by repo: { pid, began, at }, in this runner's own folder, so a restart knows them. */
+const CLONES = join(HOME, 'clones.json');
+const clones = () => {
+  try {
+    const all = JSON.parse(readFileSync(CLONES, 'utf8'));
+    return all && typeof all === 'object' && !Array.isArray(all) ? all : {};
+  } catch {
+    return {};
+  }
+};
+const clonesKeep = (all) => {
+  const tmp = `${CLONES}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(all), { mode: 0o600 });
+  renameSync(tmp, CLONES);
+};
+/** `ps` in one language and time zone: two runners here (one by hand, say) then read one start time alike. */
+const steady = (c, a, o) => spawnSync(c, a, { ...o, env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' } });
+/** Its osascript still there, and that one (a later process can take its id, after a restart of the Mac say). */
+const cloning = (c) => codexAlive(c, steady);
+const COPY = 'commit-';
+/** A copy's name says whose it is, the runner's process and when that began, so another runner never sweeps it. */
+const copyName = (pid) => {
+  const began = startOf(pid, steady);
+  return began && `${COPY}${pid}-${sha256(began).toString('hex').slice(0, 12)}-`;
+};
+/** This process's own copies while it uses them: one it couldn't clear is swept with the next. */
+const copying = new Set();
+/** Whether a copy is in use: here, or by a runner still there (a process `ps` can't tell of counts as that runner). */
+const copyHeld = (name) => {
+  const pid = Number(/^commit-(\d{1,10})-[0-9a-f]{12}-/.exec(name)?.[1]);
+  if (!(pid > 0)) return false;
+  if (pid === process.pid) return copying.has(name);
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  const its = copyName(pid);
+  return !its || name.startsWith(its);
+};
+/**
+ * A copy cleared away. A run can lock its files, or deny their removal, and a clone keeps that: taken off first, in the
+ * copy alone (-P: a link in it is never followed; -h isn't needed, a link holds no lock here).
+ */
+const clearCopy = (at) => {
+  if (!existsSync(at)) return;
+  if (process.platform === 'darwin')
+    for (const [c, ...a] of [
+      ['/bin/chmod', '-N'],
+      ['/usr/bin/chflags', 'nouchg,nouappnd'],
+      ['/bin/chmod', '-N'],
+      ['/bin/chmod', 'u+rwX'],
+    ])
+      spawnSync(c, ['-R', '-P', ...a, at], { stdio: 'ignore', timeout: 120_000 });
+  try {
+    rmSync(at, { recursive: true, force: true });
+  } catch {
+    log({ event: 'a run’s copy couldn’t be cleared' });
+  }
+};
+/**
+ * Copies nothing is making or reading any more, and the notes of clones that ended: at the start, and before each copy.
+ * Never one whose runner is still there: git may be reading it, and a file gone from it would be committed as deleted.
+ */
+export function sweepCopies() {
+  const all = clones();
+  const live = Object.fromEntries(Object.entries(all).filter(([, c]) => cloning(c)));
+  if (Object.keys(live).length !== Object.keys(all).length) clonesKeep(live);
+  const busy = new Set(Object.values(live).map((c) => c.at));
+  let names = [];
+  try {
+    names = readdirSync(join(HOME, 'push', 'tmp'));
+  } catch {}
+  for (const n of names)
+    if (n.startsWith(COPY) && !busy.has(n) && !copyHeld(n)) clearCopy(join(HOME, 'push', 'tmp', n));
+}
+/**
+ * A Mac Codex run's folder as it is at one moment, copied into this runner's own folder, which no run can write
+ * (R-638): { copy, clear } or { why }. A process the run left inside its wall may still be changing the folder, and
+ * could turn a folder into a link outside between a check and a read. So nothing reads the folder by its paths: one
+ * clonefile(2) of the whole of it, made by the kernel, links kept as links at any depth, and every check and git read
+ * only the copy. Never `cp -cR`, which walks (it brought outside bytes 148 times in 150 under such a flip).
+ *
+ * A clone can't be stopped: killed, the kernel finishes it all the same. So it isn't waited on past CLONE's limit, and
+ * its copy is used only when that very call said so in time; each has a folder of its own, never looked for later. One
+ * not back (macOS asking for access to the folder, say) is noted for its repo, and no other is asked for there until
+ * it ends, so the person is never asked twice.
+ */
+export async function cloneRun(rec) {
+  const wt = rec?.push?.wt;
+  if (typeof wt !== 'string' || typeof rec.path !== 'string') return { why: 'no record' };
+  sweepCopies();
+  const repo = realOf(rec.path);
+  if (clones()[repo]) return { why: 'no copy' };
+  // This runner's folder by its real path (the clone follows no link in either); the run's as it was made.
+  const mine = copyName(process.pid);
+  if (!mine) return { why: 'no copy' };
+  const box = mkdtempSync(join(realOf(scratchDir()), mine));
+  copying.add(basename(box));
+  const clear = () => {
+    copying.delete(basename(box));
+    clearCopy(box);
+  };
+  try {
+    if (statSync(box).dev !== lstatSync(wt).dev) {
+      clear();
+      return { why: 'other disk' };
+    }
+  } catch {
+    clear();
+    return { why: 'no copy' };
+  }
+  const copy = join(box, 'copy');
+  const child = spawn(osascriptOf(), ['-l', 'JavaScript', '-e', CLONE, wt, copy], {
+    env: { PATH: '/usr/bin:/bin' },
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  let said = '';
+  child.stdout.on('data', (d) => {
+    said = `${said}${d}`.slice(0, 100);
+  });
+  const ended = new Promise((done) => {
+    child.once('error', () => done(false));
+    child.once('close', (code) => done(code === 0 && said.trim() === 'cloned'));
+  });
+  // Noted as it starts, so a runner that ends while it waits knows of it.
+  if (child.pid)
+    clonesKeep({
+      ...clones(),
+      [repo]: { pid: child.pid, began: startOf(child.pid, steady), at: basename(box) },
+    });
+  const forget = () => {
+    const all = clones();
+    // Its own note only: another's may be there by the time a late one ends.
+    if (all[repo]?.at !== basename(box)) return;
+    delete all[repo];
+    clonesKeep(all);
+  };
+  let timer;
+  const late = new Promise((done) => {
+    timer = setTimeout(() => done('late'), cloneMs()); // honesty: ends a wait, moves no stage
+  });
+  const made = await Promise.race([ended, late]);
+  clearTimeout(timer);
+  if (made === 'late') {
+    log({ event: 'a run’s copy not made in time' });
+    ended.then(() => {
+      forget();
+      clear();
+    });
+    return { why: 'no copy' };
+  }
+  forget();
+  // Its folder turned into a link: the clone is that link, never what it leads to.
+  if (made && !lstatSync(copy).isDirectory()) {
+    clear();
+    return { why: 'outside the folder' };
+  }
+  if (!made) {
+    clear();
+    return { why: 'no copy' };
+  }
+  return { copy, clear };
+}
+/** Whether a link at `f` leads out by its text: an absolute path, or one past the top at any step (`../copy/x`). */
+const leadsOut = (f, to) => {
+  let deep = f.split('/').length - 1;
+  return (
+    isAbsolute(to) ||
+    to.split('/').some((s) => {
+      deep += s === '..' ? -1 : s && s !== '.' ? 1 : 0;
+      return deep < 0;
+    })
+  );
+};
+/**
+ * Whether the person's own git would store any of these files otherwise than the copy's does, which reads none of their
+ * settings: a filter they set only on this computer (git-crypt, often), and the copy would push in plain text what
+ * their git encrypts. Asked of git itself with their config and attribute files (the repo's info/attributes,
+ * core.attributesFile or its default, the system's) and the base commit's attributes; no file of the run's names one.
+ * First the attributes: a filter named by either is held, so no program is ever run, and so is an encoding only one of
+ * them has. Anything git warns of (a file it can't read) is held. Then each file's id by both: line endings, `ident`
+ * and the like count only where they change what is stored.
+ */
+function filteredHere(git, gitDir, paths, files, wt) {
+  const own = {
+    GIT_DIR: gitDir,
+    GIT_CONFIG_NOSYSTEM: '0',
+    GIT_ATTR_NOSYSTEM: '0',
+    GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,
+    LC_ALL: 'C',
+  };
+  // One read from the folder git stands in would be the run's.
+  const file = git(['config', '--type=path', '--get', 'core.attributesFile'], undefined, own);
+  const at = String(file.stdout).replace(/\n$/, '');
+  if (file.status !== 1 && (file.status !== 0 || !isAbsolute(at) || inside(at, wt))) return true;
+  const both = (a, input) => [{}, own].map((env) => git(a, input, env));
+  const attrs = both(
+    ['check-attr', '-z', '--stdin', 'filter', 'working-tree-encoding'],
+    `${paths.join('\0')}\0`,
+  );
+  if (attrs.some((r) => r.status !== 0 || r.stderr)) return true;
+  // path, attribute, its value, and so on.
+  const [here, theirs] = attrs.map((r) => String(r.stdout).split('\0'));
+  for (const said of [here, theirs])
+    for (let i = 0; i + 2 < said.length; i += 3)
+      if (said[i + 1] === 'filter' && said[i + 2] !== 'unspecified' && said[i + 2] !== 'unset') return true;
+  if (here.join('\0') !== theirs.join('\0')) return true;
+  if (!files.length) return false;
+  const quoted = files.map((f) => `"${f.replace(/[\\"]/g, '\\$&').replace(/\n/g, '\\n')}"\n`);
+  const ids = both(['hash-object', '--stdin-paths'], quoted.join(''));
+  return ids.some((r) => r.status !== 0) || String(ids[0].stdout) !== String(ids[1].stdout);
+}
+/**
+ * commitRun's commit on a Mac, from the run's copy (cloneRun), after its checks: made in this runner's own repo with an
+ * index of its own, so neither the person's repo config nor anything of the run's names a program to git, then put on
+ * the run's branch. Line endings and the like as the base commit's own attributes say (--attr-source: a git before 2.41
+ * refuses it, and the run is held), never the run's; a file the base, or the person's own git (filteredHere), keeps
+ * through a filter is held, since no filter is run. The run's .gitignore counts as it does on Linux: it only picks
+ * among the run's own files. What a person staged in the run's folder is never replaced (the wall keeps the run from
+ * its index): the run is held.
+ */
+function commitCopy(rec, { branch, copy, git: theirs, words, name, email }, run) {
+  const p = rec.push;
+  const remote = /^github\.com\/([A-Za-z0-9_.-]{1,100})\/([A-Za-z0-9_.-]{1,100})$/.exec(String(p.remote));
+  if (!remote || !/^[0-9a-f]{40,64}$/.test(String(p.commit))) return { why: 'no record' };
+  const failed = { why: 'commit failed' };
+  const at = () => {
+    const r = theirs('rev-parse', '--verify', '-q', `refs/heads/${branch}^{commit}`);
+    return r.status === 0 ? String(r.stdout).trim() : '';
+  };
+  // The folder's index against where the run began: 0 as it was, 1 something staged. No file is opened for it.
+  const staged = () => theirs('diff-index', '--cached', '--quiet', p.commit).status;
+  // The folder's index moved with its branch, so it reads as committed. What someone staged since stays staged; where
+  // that's a file the run changed too, git refuses and touches nothing.
+  const settle = (from, to) => theirs('read-tree', '-m', '-i', from, to).status === 0;
+  const was = at();
+  if (!/^[0-9a-f]{40,64}$/.test(was)) return { why: 'not its branch' };
+  // Committed already (a look cut short after it): that commit is the one.
+  if (was !== p.commit) {
+    settle(p.commit, was);
+    return { branch };
+  }
+  const begun = staged();
+  if (begun !== 0) return begun === 1 ? { why: 'staged' } : failed;
+  // Files git leaves out of the folder (a sparse checkout) would read as deleted in an index of our own.
+  const flags = theirs('ls-files', '-t', '-z');
+  if (flags.status !== 0) return failed;
+  if (
+    String(flags.stdout)
+      .split('\0')
+      .some((l) => l.startsWith('S '))
+  )
+    return { why: 'sparse checkout' };
+  if (!name || !email) return { why: 'git identity' };
+  const mine = fetchRun(rec, remote, branch, run);
+  if (mine.why) return mine.why === 'record' ? { why: 'no record' } : failed;
+  const git = (a, input, env = {}) =>
+    run(
+      'git',
+      [
+        ...NO_HOOKS,
+        '-c',
+        'core.commitGraph=false',
+        // The own repo is bare.
+        '-c',
+        'core.bare=false',
+        // A name some disks read as .git is refused by `add`, on any system.
+        '-c',
+        'core.protectHFS=true',
+        '-c',
+        `core.excludesFile=${join(realOf(rec.path), '.git', 'info', 'exclude')}`,
+        `--attr-source=${p.commit}`,
+        ...a,
+      ],
+      {
+        cwd: copy,
+        encoding: 'utf8',
+        ...(input === undefined ? {} : { input }),
+        stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+        timeout: 120_000,
+        maxBuffer: 256 * 1024 * 1024,
+        env: {
+          ...process.env,
+          GIT_TERMINAL_PROMPT: '0',
+          GIT_CONFIG_NOSYSTEM: '1',
+          GIT_CONFIG_GLOBAL: '/dev/null',
+          GIT_NO_REPLACE_OBJECTS: '1',
+          GIT_DIR: mine.own,
+          GIT_WORK_TREE: copy,
+          GIT_INDEX_FILE: join(dirname(copy), 'index'),
+          GIT_AUTHOR_NAME: name,
+          GIT_AUTHOR_EMAIL: email,
+          GIT_COMMITTER_NAME: name,
+          GIT_COMMITTER_EMAIL: email,
+          ...env,
+        },
+      },
+    );
+  const names = (r) => String(r.stdout).split('\0').filter(Boolean);
+  if (git(['read-tree', p.commit]).status !== 0) return failed;
+  // Our own index says it, whatever a person took out of the folder's (commitRun's look).
+  const unopened = holdsSubmodule((...a) => git(a));
+  if (unopened) return { why: HELD_UNOPENED[unopened] };
+  // A repository of its own, told by the `/` git ends it with, before `add` looks in it.
+  const loose = git(['ls-files', '--others', '--exclude-standard', '-z']);
+  if (loose.status !== 0) return failed;
+  if (names(loose).some((f) => f.endsWith('/'))) return { why: 'nested repo' };
+  if (git(['add', '-A']).status !== 0) return failed;
+  const diff = git(['diff-index', '--cached', '--name-only', '--no-renames', '-z', p.commit]);
+  if (diff.status !== 0) return failed;
+  const paths = names(diff);
+  if (!paths.length) return { why: 'nothing changed' };
+  const files = [];
+  for (const f of paths) {
+    let l;
+    try {
+      l = lstatSync(join(copy, f));
+    } catch {
+      continue; // deleted
+    }
+    if (l.isDirectory()) return { why: 'nested repo' };
+    if (l.isSymbolicLink()) {
+      const to = readlinkSync(join(copy, f));
+      if (leadsOut(f, to) || !inside(resolve(dirname(join(copy, f)), to), copy))
+        return { why: 'outside the folder' };
+    } else files.push(f);
+  }
+  if (filteredHere(git, join(realOf(rec.path), '.git', 'worktrees', basename(p.wt)), paths, files, p.wt))
+    return { why: 'git filter' };
+  const tree = git(['write-tree']);
+  if (tree.status !== 0) return failed;
+  const made = git(['commit-tree', String(tree.stdout).trim(), '-p', p.commit], words);
+  const tip = made.status === 0 ? String(made.stdout).trim() : '';
+  if (!/^[0-9a-f]{40,64}$/.test(tip)) return failed;
+  const ref = `refs/rhesa-made/${branch}`;
+  if (git(['update-ref', ref, tip]).status !== 0) return failed;
+  // Into the person's repo by its .git alone, none of it opening the run's folder: the commit's objects, the index, then
+  // the branch, only while it is still where the run began. The index first: a branch moved past an index left behind
+  // would have the person's next commit there delete the run's files.
+  const got = theirs(
+    ...['-c', 'gc.auto=0', '-c', 'maintenance.auto=false', 'fetch', '--quiet', '--no-tags'],
+    ...['--no-write-fetch-head', '--no-recurse-submodules', mine.own, ref],
+  );
+  git(['update-ref', '-d', ref]);
+  if (got.status !== 0) return failed;
+  if (!settle(p.commit, tip)) return staged() === 1 ? { why: 'staged' } : failed;
+  theirs('update-ref', `refs/heads/${branch}`, tip, p.commit);
+  // Where the branch is now says whether it's committed.
+  if (at() === tip) return { branch };
+  settle(tip, p.commit);
+  return failed;
+}
 /** One turn of the loop: how long to wait before the next. Paused, half a minute, asking Rhesa only for stops. */
 let lastReport = 0;
 /** A pause or resume Rhesa didn't take the answer for: the next look waits a few seconds rather than asking at once. */
@@ -6966,6 +7393,7 @@ async function run() {
   // A push a crash cut short is tried again: its run's record holds no push in flight any more (pushAndOpen).
   for (const [id, r] of Object.entries(started())) if (r?.pushing) startedKeep(id, { pushing: false });
   sweepWallTries();
+  sweepCopies();
   watchSpool();
   for (;;) {
     const wait = await tick();
