@@ -2616,6 +2616,61 @@ const worktreeGit = (repoPath, wt, args, o = {}, run = spawnSync) =>
       GIT_CONFIG_GLOBAL: '/dev/null',
     },
   });
+/**
+ * Why git may not open a run's folder: its index names a submodule (`submodule`, a gitlink), or couldn't be read
+ * (`unread`, never said to be a submodule); false when it may. Git run on such a folder
+ * (`status`, `add`, `diff`) starts git inside the submodule, with the config and attributes it finds there: a run can
+ * write those, and a filter they name runs here, outside every wall (R-638's security read, shown on git 2.50.1;
+ * `--ignore-submodules=all` stops it for `status`, not for `add`). So no git opens the folder then. Only the index is
+ * read here, in the repo's own .git, which a run can't write.
+ */
+const holdsSubmodule = (git) => holdsGitlink(git('ls-files', '--stage', '-z'));
+/** What `ls-files --stage -z` or `ls-tree -r -z` says: a gitlink (`submodule`), none (false), or no answer (`unread`). */
+const holdsGitlink = (r) =>
+  r.status !== 0
+    ? 'unread'
+    : String(r.stdout)
+          .split('\0')
+          .some((l) => l.startsWith('160000 '))
+      ? 'submodule'
+      : false;
+/** The line of a run held for either. */
+const HELD_UNOPENED = { submodule: 'holds a submodule', unread: 'repo unread' };
+/** The same of a commit (`submodule`, `unread` or false), from the repo's objects: no folder is opened. */
+const commitHoldsSubmodule = (repo, commit, run = spawnSync) =>
+  holdsGitlink(
+    run('git', [...NO_HOOKS, '-C', repo, 'ls-tree', '-r', '-z', '--full-tree', commit], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 60_000,
+      maxBuffer: 256 * 1024 * 1024,
+    }),
+  );
+/** The last commit looked at in each repo, so a look every few seconds reads a big tree once. */
+const submodules = new Map();
+/**
+ * The same of the repo's default branch, as origin last gave it here: what a look says before anyone presses Start.
+ * Nothing known of it says no; the run's own base is read again at its start. `unread` isn't kept: the next look reads
+ * it again.
+ */
+const originHoldsSubmodule = (repoPath, run = spawnSync) => {
+  const repo = realOf(repoPath);
+  for (const ref of ['refs/remotes/origin/HEAD', 'refs/remotes/origin/main']) {
+    const r = run('git', [...NO_HOOKS, '-C', repo, 'rev-parse', '--verify', '-q', `${ref}^{commit}`], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 30_000,
+    });
+    const commit = r.status === 0 ? String(r.stdout).trim() : '';
+    if (!/^[0-9a-f]{40,64}$/.test(commit)) continue;
+    const known = submodules.get(repo);
+    if (known?.commit === commit) return known.holds;
+    const holds = commitHoldsSubmodule(repo, commit, run);
+    if (holds !== 'unread') submodules.set(repo, { commit, holds });
+    return holds;
+  }
+  return false;
+};
 /** A branch name a job's base may be: letters, digits and . _ / -, never an option, never a range. */
 const BASE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$/;
 /**
@@ -4617,7 +4672,9 @@ export function codexRhesa(run = spawnSync) {
 /**
  * Whether each allowed product could run Codex here, said with each look (`codex=<product>:<state>,…`) so a Start offers
  * Codex only where it can start, and its card says the one true reason where it can't: `ok`; `none` (not installed);
- * `wall` (no read wall holds here); `mcp` (Codex hasn't Rhesa's MCP); `mode` (that repo's mode on this computer asks).
+ * `wall` (no read wall holds here); `mcp` (Codex hasn't Rhesa's MCP); `mode` (that repo's mode on this computer asks);
+ * `submodule` (its default branch holds one: git in a run's folder would run what the run left in it, R-638); `unread`
+ * (git didn't say whether it does: the next look asks again).
  */
 export function codexStates(c, run = spawnSync, platform = codexPlatform()) {
   // Codex there at all, then a CODEX_HOME it can give (codexHomeOk) and a wall that holds: on a Mac, not before the
@@ -4644,7 +4701,7 @@ export function codexStates(c, run = spawnSync, platform = codexPlatform()) {
         ? 'wall'
         : base === 'ok' && !STRONG.includes(r.mode)
           ? 'mode'
-          : base;
+          : (base === 'ok' && originHoldsSubmodule(r.path, run)) || base;
     // One repo of the product that can't: the product can't (its job may name that one).
     if (out[r.product] !== undefined && out[r.product] !== 'ok') continue;
     out[r.product] = s;
@@ -4721,7 +4778,8 @@ export function startCodex(
   if (platform === 'darwin' && !macProven()) throw Error(CODEX_NOT.proof);
   if (gitCredentialLines(repo.path)) throw Error(CODEX_NOT.creds);
   const state = codexStates({ repos: [repo] }, run, platform)[repo.product];
-  if (state !== 'ok') throw Error(CODEX_NOT[state] ?? CODEX_NOT.none);
+  // A submodule is judged by the run's own base, below: the look read the default branch as it was last fetched.
+  if (!['ok', 'submodule', 'unread'].includes(state)) throw Error(CODEX_NOT[state] ?? CODEX_NOT.none);
   const made = prepareWorktree(job, repo.path, run);
   if (!made) throw Error('couldn’t make a folder of its own for the run');
   const branch = `worktree-${basename(made.wt)}`;
@@ -4729,6 +4787,16 @@ export function startCodex(
     dropWorktree(repo.path, made.wt, branch, run);
     return Error(why);
   };
+  // On every system: holding it only at its end would lose the run, and leave a folder where the person's own git runs
+  // what the run left (R-638).
+  const holds = commitHoldsSubmodule(realOf(repo.path), made.commit, run);
+  if (holds === 'unread') throw refuse(CODEX_NOT.unread);
+  if (holds)
+    throw refuse(
+      run(CLAUDE, ['--version'], { stdio: 'ignore', timeout: 30_000 }).status === 0
+        ? CODEX_NOT.submodule
+        : CODEX_NOT.submoduleOnly,
+    );
   if (linksOut(realOf(repo.path), made, null)) throw refuse('the repo holds a link out of the run’s folder');
   const own = run(
     'git',
@@ -4936,6 +5004,10 @@ const CODEX_NOT = {
   mode: 'this computer allows asking runs only for this repo',
   proof: 'Codex isn’t offered on a Mac yet: its wall hasn’t been shown to hold in a real run',
   creds: 'the repo’s git config holds a credential (a token in a remote’s address, or an extra header)',
+  // Said in full by the app (copy-runs.ts why): Claude Code can take the task, or isn't on this computer.
+  submodule: 'the repo has a git submodule',
+  submoduleOnly: 'the repo has a git submodule, and Claude Code isn’t here',
+  unread: 'git couldn’t read the repo',
   applied: 'Codex didn’t say it applied Rhesa’s wall, so it was stopped and nothing of it is kept',
 };
 
@@ -6412,7 +6484,11 @@ async function pushAndOpen(jobId) {
       rec.agent !== 'codex'
         ? null
         : codexPlatform() === 'darwin'
-          ? { why: 'codex on a mac' }
+          ? {
+              why:
+                HELD_UNOPENED[holdsSubmodule((...a) => worktreeGit(rec.path, rec.push.wt, a))] ??
+                'codex on a mac',
+            }
           : commitRun(rec, printable(title));
     if (made?.branch) startedKeep(jobId, { committed: true });
     const out = made?.why ? made : openPull(jobId, started()[jobId] ?? rec, printable(title));
@@ -6656,7 +6732,10 @@ function tidyCodex(rec, run = spawnSync) {
     });
     return;
   }
-  const st = worktreeGit(rec.path, p.wt, ['status', '--porcelain', '--untracked-files=all'], {}, run);
+  const git = (...a) => worktreeGit(rec.path, p.wt, a, { maxBuffer: 256 * 1024 * 1024 }, run);
+  // Kept for a person, changed or not: only git could say, and it isn't run there.
+  if (holdsSubmodule(git)) return;
+  const st = git('status', '--porcelain', '--untracked-files=all');
   if (st.status === 0 && !String(st.stdout).trim()) dropWorktree(rec.path, p.wt, branch, run);
 }
 
@@ -6723,6 +6802,8 @@ export function commitRun(rec, title, run = spawnSync) {
   const head = git('symbolic-ref', '-q', 'HEAD');
   if (head.status !== 0 || String(head.stdout).trim() !== `refs/heads/${branch}`)
     return { why: 'not its branch' };
+  const unopened = holdsSubmodule(git);
+  if (unopened) return { why: HELD_UNOPENED[unopened] };
   const st = git('status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames');
   if (st.status !== 0) return { why: 'commit failed' };
   const paths = String(st.stdout)
