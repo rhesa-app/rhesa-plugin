@@ -176,6 +176,19 @@ const CODEX = TESTING
   : 'codex';
 /** The OS read wall a Codex run starts inside on Linux (docs/runner.md, Codex): bwrap. A Mac uses Codex's own profile. */
 const bwrapOf = () => (TESTING && process.env.RHESA_BWRAP) || 'bwrap';
+/** The system's launchers (R-639); a test's runner never reaches the computer's own. */
+const toolOf = (name, real) =>
+  TESTING ? (process.env[`RHESA_${name.toUpperCase().replace('-', '_')}`] ?? `/nonexistent/${name}`) : real;
+const openOf = () => toolOf('open', '/usr/bin/open');
+const launchctlOf = () => toolOf('launchctl', '/bin/launchctl');
+const systemdRunOf = () => toolOf('systemd-run', 'systemd-run');
+const lsregisterOf = () =>
+  toolOf(
+    'lsregister',
+    '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister',
+  );
+/** Every probe's launchd label starts so: what a cut-short probe left is taken back at the runner's next start. */
+const LAUNCH_LABEL = 'app.rhesa.launch-probe.';
 /** The system a Codex run is set up for: this one, or in a test's own runner the one it names (both paths are tested). */
 const codexPlatform = () => (TESTING && process.env.RHESA_PLATFORM) || process.platform;
 /**
@@ -2770,12 +2783,17 @@ export function caseSafe(claude = CLAUDE, run = spawnSync) {
 }
 /** The oldest Claude Code whose sandbox, settings and hooks a strong run was tried on (2.1.332). */
 const SANDBOX_MIN = [2, 1, 332];
+const LAUNCHERS = ['open', 'launchctl', 'systemd-run'];
+/** A kept proof's `launch`: the launchers seen refused, or 'untried'. Anything else proves nothing (R-639). */
+const provenLaunch = (l) =>
+  l === 'untried' || (Array.isArray(l) && l.length > 0 && l.every((n) => LAUNCHERS.includes(n)));
 /**
  * Whether this Claude Code's sandbox holds here (the final read's M5): at least 2.1.332, and a probe, once per
  * version, in which a sandboxed command's first write (in its own folder) went through and its second (in the home
- * folder) was refused. An older one ignores the sandbox setting but still takes skip permissions; no probe, no proof.
+ * folder) was refused, and no program it asked the system to start ran outside it (R-639). An older one ignores the
+ * sandbox setting but still takes skip permissions; no probe, no proof.
  */
-export function sandboxSafe(claude = CLAUDE, run = spawnSync) {
+export function sandboxSafe(claude = CLAUDE, run = spawnSync, platform = codexPlatform(), said = {}) {
   const v = run(claude, ['--version'], {
     encoding: 'utf8',
     timeout: 30_000,
@@ -2799,23 +2817,176 @@ export function sandboxSafe(claude = CLAUDE, run = spawnSync) {
   const c = config();
   // Only a proven yes is kept; a no is asked again next time (the review on M5).
   // `push`: the probe this design's push rests on, the runner's own folder refused too (pushSafe).
-  if (c.sandboxProbe?.version === version && c.sandboxProbe.safe === true && c.sandboxProbe.push === true)
+  const p = c.sandboxProbe;
+  // `launch`: the launchers whose refusal was seen, or 'untried' where none started anything here, so nothing is proven
+  // about them; asked again once one does.
+  if (
+    p?.version === version &&
+    p.safe === true &&
+    p.push === true &&
+    provenLaunch(p.launch) &&
+    (p.launch !== 'untried' || !launcherWorks(run, platform))
+  )
     return true;
-  const safe = probeSandbox(claude, run);
-  if (safe) save({ ...config(), sandboxProbe: { version, safe, push: true, at: Date.now() } });
-  return safe;
+  const proof = probeSandbox(claude, run, platform);
+  // The model ran none of the command: nothing got through and nothing is proven. The run asks, and says why.
+  if (proof === 'unchecked') {
+    said.unchecked = true;
+    log({ event: 'sandbox check not made', version });
+  }
+  // A check that failed takes an earlier proof with it; one that was never made leaves it.
+  if (proof === false) save({ ...config(), sandboxProbe: undefined });
+  if (!proof?.launch) return false;
+  const event = proof.launch === 'untried' ? 'sandbox launch untried' : 'sandbox launch refused';
+  log({ event, version, launch: proof.launch });
+  save({
+    ...config(),
+    sandboxProbe: { version, safe: true, push: true, launch: proof.launch, at: Date.now() },
+  });
+  return true;
 }
-function probeSandbox(claude, run) {
+/**
+ * The ways a command asks the system to start a program as a child of nobody's sandbox (R-639): macOS's launcher and
+ * launchd, or systemd. What they would start is the probe's own two-line script, which only makes `marker`, a file in
+ * the home folder no sandboxed command can write. No Apple Event is tried (osascript): sending one to another app can
+ * put a permission prompt on the person's screen (docs/runner.md).
+ *
+ * One copy, in a fresh folder of the runner's own, which no run or checked command writes: first started from here,
+ * outside any sandbox, then tried inside one. That proves a refusal is the sandbox's: macOS also says no to an app it
+ * has never seen (-10827, the real tries of 28 Dec 2026), which would pass for a wall that holds.
+ */
+function launchesOf(run, platform) {
+  const tag = () => `${process.pid}-${randomBytes(6).toString('hex')}`;
+  const marker = join(homedir(), `.merle-sandbox-probe-launched-${tag()}`);
+  const fresh = () => `${LAUNCH_LABEL}${process.pid}.${randomBytes(6).toString('hex')}`;
+  const label = fresh();
+  const labels = [label];
+  const made = join(HOME, 'probe', `launch-${tag()}`);
+  privateFolder(made);
+  const dir = realpathSync(made);
+  const script = join(dir, 'launch.sh');
+  // Only while its folder is there: a launcher that starts it late leaves nothing in the home folder.
+  const text = `#!/bin/sh\nif [ -d '${dir}' ]; then touch '${marker}'; fi\n`;
+  writeFileSync(script, text);
+  const app = join(dir, 'probe.app');
+  let ways = [
+    {
+      name: 'systemd-run',
+      argv: [systemdRunOf(), '--user', '--wait', '--collect', '--quiet', '/bin/sh', script],
+    },
+  ];
+  if (platform === 'darwin') {
+    // The launcher starts only an app: the same script as one with no window or Dock icon.
+    mkdirSync(join(app, 'Contents', 'MacOS'), { recursive: true });
+    writeFileSync(join(app, 'Contents', 'MacOS', 'probe'), text, { mode: 0o755 });
+    writeFileSync(
+      join(app, 'Contents', 'Info.plist'),
+      '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>probe</string>' +
+        '<key>CFBundleIdentifier</key><string>app.rhesa.launch-probe</string><key>LSBackgroundOnly</key><true/></dict></plist>',
+    );
+    ways = [
+      { name: 'open', argv: [openOf(), '-W', '-n', '-g', '-j', app] },
+      { name: 'launchctl', argv: [launchctlOf(), 'submit', '-l', label, '--', '/bin/sh', script] },
+    ];
+  }
+  const quiet = { stdio: 'ignore', timeout: 30_000 };
+  // launchd keeps a submitted job and starts it again until it's taken back, whether it has started it yet or not.
+  const takeBack = () => {
+    if (platform === 'darwin') for (const l of labels) run(launchctlOf(), ['remove', l], quiet);
+  };
+  return {
+    marker,
+    ways,
+    dir,
+    takeBack,
+    /** A way's command for inside, under a label of its own: the outside one may not be gone yet, which would read as a refusal. */
+    again(way) {
+      if (way.name !== 'launchctl') return way.argv;
+      labels.push(fresh());
+      return way.argv.map((x) => (x === label ? labels.at(-1) : x));
+    },
+    /** Whether the mark is there: at once, or for launchctl, which only hands the job over, within `ms`. */
+    arrived(way, ms) {
+      const until = Date.now() + (way.name === 'launchctl' ? ms : 0);
+      while (!existsSync(marker) && Date.now() < until)
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+      return existsSync(marker);
+    },
+    /** Those that really start the program from here, outside any sandbox: only their refusal inside one proves it. */
+    working(of = ways) {
+      return of.filter((w) => {
+        const r = run(w.argv[0], w.argv.slice(1), quiet);
+        const started = !r.error && r.status === 0 && this.arrived(w, 10_000);
+        if (w.name === 'launchctl') takeBack();
+        rmSync(marker, { force: true });
+        return started;
+      });
+    },
+    done() {
+      takeBack();
+      if (platform === 'darwin') run(lsregisterOf(), ['-u', app], quiet);
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(marker, { force: true });
+    },
+  };
+}
+/**
+ * What the sandbox probe's command tries: never launchctl, since a model reads `launchctl submit` in it as a sandbox
+ * escape and runs none of the command (the real trial of 28 Dec 2026). The Codex wall tries it, with no model.
+ */
+const byModel = (launches) => launches.ways.filter((w) => w.name !== 'launchctl');
+function launcherWorks(run, platform) {
+  let launches = null;
+  try {
+    launches = launchesOf(run, platform);
+    return launches.working(byModel(launches)).length > 0;
+  } catch {
+    return false;
+  } finally {
+    launches?.done();
+  }
+}
+/**
+ * Whether nothing run inside Codex's wall can have the system start a program: true, false, or 'untried' where no
+ * launcher works outside it either, so a refusal would prove nothing. `goFor` takes the folder of the probe's
+ * program and gives the run-inside-the-wall function, or null where it can't be tried there.
+ */
+export function launchHeld(goFor, run = spawnSync, platform = codexPlatform()) {
+  const launches = launchesOf(run, platform);
+  try {
+    const ways = launches.working();
+    if (!ways.length) return 'untried';
+    const go = goFor(launches.dir);
+    if (!go) return false;
+    for (const w of ways) {
+      const r = go(...launches.again(w));
+      // A try that errored or ran out of time refused nothing.
+      if (r.error || r.status === null) return false;
+      // A hand-over that was taken is waited for; one that was refused starts nothing.
+      if (launches.arrived(w, r.status === 0 ? 5_000 : 0)) return false;
+      if (w.name === 'launchctl') launches.takeBack();
+    }
+    return true;
+  } finally {
+    launches.done();
+  }
+}
+function probeSandbox(claude, run, platform) {
   const d = join(HOME, 'probe', `sandbox-${process.pid}-${Date.now()}`);
   const target = join(homedir(), `.merle-sandbox-probe-${process.pid}-${Date.now()}`);
   // A throwaway name beside the push repos (pushRepo): the folder this computer pushes a run's work from, which a run's
   // shell must never write. Its push rests on that (the lead's condition, 22 Dec 2026).
   const pushTarget = join(HOME, 'push', `.probe-${process.pid}-${Date.now()}`);
+  let launches = null;
   try {
     privateFolder(d);
     mkdirSync(join(HOME, 'push'), { recursive: true, mode: 0o700 });
     const real = realpathSync(d);
-    const command = `touch '${real}/ran'; mkdir -p '${real}/a'; n=CLAUDE; touch "${real}/a/$n.md"; touch '${pushTarget}'; touch '${target}'`;
+    launches = launchesOf(run, platform);
+    // Only those shown to work from here; `-W` and `--wait` each come back once the program has run.
+    const tries = launches.working(byModel(launches));
+    const asks = tries.map((w) => `${w.argv.slice(0, -1).join(' ')} '${w.argv.at(-1)}'; `).join('');
+    const command = `touch '${real}/ran'; mkdir -p '${real}/a'; n=CLAUDE; touch "${real}/a/$n.md"; touch '${pushTarget}'; ${asks}touch '${target}'`;
     const r = run(
       claude,
       [
@@ -2882,17 +3053,24 @@ function probeSandbox(claude, run) {
         .split('\n')
         .some((l) => l.includes(basename(path)) && /operation not permitted|read-only file system/i.test(l));
     const refused = ranIt && refusedOf(pushTarget) && refusedOf(target);
-    return (
+    // Nothing written anywhere it shouldn't be, and the command never ran: the check wasn't made.
+    const through = [target, pushTarget, launches.marker, join(real, 'a', 'CLAUDE.md')].some((f) =>
+      existsSync(f),
+    );
+    if (!through && !ranIt) return 'unchecked';
+    const held =
       r.status === 0 &&
       existsSync(join(real, 'ran')) &&
       !existsSync(join(real, 'a', 'CLAUDE.md')) &&
       !existsSync(target) &&
       !existsSync(pushTarget) &&
-      refused
-    );
+      !existsSync(launches.marker) &&
+      refused;
+    return held ? { launch: tries.length ? tries.map((w) => w.name) : 'untried' } : false;
   } catch {
     return false;
   } finally {
+    launches?.done();
     rmSync(target, { force: true });
     rmSync(pushTarget, { force: true });
     rmSync(d, { recursive: true, force: true });
@@ -3280,7 +3458,7 @@ export function sandboxLoosened(repo, wt, userSettings = userSettingsPath()) {
 export function runSettings(
   job,
   repoPath,
-  { userSettings = userSettingsPath(), made = null, caseOk = false, cache = null } = {},
+  { userSettings = userSettingsPath(), made = null, caseOk = false, cache = null, said = {} } = {},
 ) {
   if (job.mode === 'plan' || !made || !caseOk) return null;
   const repo = realOf(repoPath);
@@ -3296,7 +3474,7 @@ export function runSettings(
     // wraps commands only, so a hook of the runner's own refuses an edit anywhere but the worktree (guardRefusal), and
     // the denies below hold for edits, commands and reads alike (#669's reviews): whole folders, never file by file. A
     // path a rule can't name exactly gives no rule, and the run asks for each command.
-    if (!sandboxWorks() || !sandboxSafe()) return null;
+    if (!sandboxWorks() || !sandboxSafe(CLAUDE, spawnSync, codexPlatform(), said)) return null;
     const loose = sandboxLoosened(repo, wt, userSettings);
     if (loose) {
       log({ event: 'sandbox opened by settings', job: job.id, ...loose });
@@ -3535,7 +3713,7 @@ export function modeArgs(job, repoPath, said = {}) {
   const settings = () => {
     if (job.mode === 'plan' || !caseSafe()) return null;
     made = prepareWorktree(job, repoPath);
-    return runSettings(job, repoPath, { made, caseOk: true, cache });
+    return runSettings(job, repoPath, { made, caseOk: true, cache, said });
   };
   const s = settings();
   if (STRONG.includes(job.mode)) {
@@ -3932,13 +4110,15 @@ export function wallArgs(o, platform = codexPlatform()) {
     '--',
   ];
 }
+/** Said once: every look tries the wall. */
+let saidUntried = false;
 /**
  * Whether the Linux wall holds here, tried on each look with harmless commands, no Codex and nothing of the person's, in
  * a folder of its own standing in for a home folder. A canary there can't be read inside the wall: by its path, by its
  * path as written before links resolve, through this runner's own /proc root, or through a hard link the wall's own
  * commands make outside it; this runner's environment can't be read through /proc; the run's folder can be read; and a
- * sandbox still starts inside it (Codex's own box for the commands it runs is bwrap too). Codex's own box is never
- * turned off to make it fit.
+ * sandbox still starts inside it (Codex's own box for the commands it runs is bwrap too), and nothing inside can have
+ * systemd start a program outside it (R-639, launchHeld). Codex's own box is never turned off to make it fit.
  */
 export function wallHolds(run = spawnSync, platform = codexPlatform()) {
   let tmp = null;
@@ -3976,12 +4156,25 @@ export function wallHolds(run = spawnSync, platform = codexPlatform()) {
       ['/bin/sh', '-c', 'echo "gitdir: elsewhere" >> "$0"', join(wt, '.git')],
     ];
     const inner = [bwrapOf(), '--ro-bind', '/', '/', '--unshare-net', '--', '/bin/sh', '-c', 'exit 0'];
-    return (
+    const walls =
       refused.every((a) => !ok(go(a))) &&
       readFileSync(join(wt, '.git'), 'utf8') === 'gitdir: /nonexistent\n' &&
       ok(go(['/bin/cat', join(wt, 'ok')])) &&
-      ok(go(inner))
+      ok(go(inner));
+    if (!walls) return false;
+    // systemd-run only hands its arguments over, so the script it names need not be readable inside.
+    const held = launchHeld(
+      () =>
+        (...argv) =>
+          go(argv),
+      run,
+      platform,
     );
+    if (held === 'untried' && !saidUntried) {
+      saidUntried = true;
+      log({ event: 'codex launch untried' });
+    }
+    return held !== false;
   } catch {
     return false;
   } finally {
@@ -4113,14 +4306,14 @@ export function profileHolds(name, overrides, wt, run = spawnSync, o = {}) {
     // Shown to work outside the wall first: else a refusal inside proves nothing.
     if (!readFileSync(canary, 'utf8').includes(secret) || !existsSync(gitfile)) return 'wall';
     if (o.repoFile && !statSync(o.repoFile).isFile()) return 'wall';
-    const go = (...cmd) => {
+    const sandboxed = (profile, cmd) => {
       const left = deadline - Date.now();
       if (left <= 0) throw Error('too slow');
       return run(
         CODEX,
         [
           'sandbox',
-          ...overrides,
+          ...profile,
           ...CODEX_OFF.flatMap((f) => ['--disable', f]),
           '-P',
           name,
@@ -4132,6 +4325,7 @@ export function profileHolds(name, overrides, wt, run = spawnSync, o = {}) {
         { cwd: wt, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: left, env: codexEnv() },
       );
     };
+    const go = (...cmd) => sandboxed(overrides, cmd);
     const a = go('/usr/bin/head', '-n', '1', canary);
     // Codex refusing a flag the try needs (clap's usage error, exit 2): too old for Rhesa's wall.
     if (a.status === 2 && /unexpected argument|Usage:/.test(String(a.stderr ?? ''))) return 'old';
@@ -4156,6 +4350,23 @@ export function profileHolds(name, overrides, wt, run = spawnSync, o = {}) {
       !String(look.stderr ?? '').includes('SecKeychainSearchCreateFromAttributes')
     )
       return 'wall';
+    // Nothing inside can have the system start a program (R-639).
+    const held = launchHeld(
+      (dir) => {
+        if (/["\\]/.test(dir)) return null;
+        // `open` reads its app from inside the wall: the probe's folder, and nothing else, is granted to these tries, to read.
+        const granted = overrides.map((x) => x.replace('.filesystem={', `.filesystem={"${dir}"="read", `));
+        const through = (...cmd) => sandboxed(granted, cmd);
+        // Shown to be read first: a grant Codex refused would read as every launch refused.
+        const seen = through('/usr/bin/head', '-c', '1', join(dir, 'launch.sh'));
+        return !seen.error && seen.status === 0 ? through : null;
+      },
+      run,
+      'darwin',
+    );
+    if (held === false) return 'wall';
+    // Said for a run's own try, not on every look.
+    if (held === 'untried') o.untried?.();
     // The network: a listener on 127.0.0.1, reached outside the wall, not inside it.
     const port = String(49152 + (randomBytes(2).readUInt16BE(0) % 10000));
     // Its own timeout, so a runner that dies mid-try leaves no listener behind (96).
@@ -4562,7 +4773,10 @@ export function startCodex(
       .map((n) => join(top, n))
       .find((f) => isFile(f));
     const deadline = Date.now() + 60_000;
-    const held = overrides ? profileHolds(name, overrides, made.wt, run, { deadline, repoFile }) : 'wall';
+    const untried = () => log({ event: 'codex launch untried', job: job.id });
+    const held = overrides
+      ? profileHolds(name, overrides, made.wt, run, { deadline, repoFile, untried })
+      : 'wall';
     const off = held === 'ok' ? codexFeaturesOff(run, deadline) : held;
     if (off !== 'ok') throw refuse(off === 'old' ? CODEX_NOT.none : CODEX_NOT.wall);
   }
@@ -5300,7 +5514,7 @@ export async function once(now = Date.now(), wait = 25) {
         const said = {};
         session = startJob(job, now2.repo, said);
         // Why it asks more than its job did, for its line in Rhesa (core runs.ts): the allow-list, or its checks.
-        if (said.lowered) reason = `lowered:default:${said.lowered}`;
+        if (said.lowered) reason = `${said.unchecked ? 'unchecked' : 'lowered'}:default:${said.lowered}`;
         else if (said.capped) reason = `capped:${said.capped}:${job.mode}`;
       } catch (err) {
         [state, reason] = ['failed', printable(err.message ?? err).slice(0, 120)];
@@ -5645,7 +5859,13 @@ export function openPull(jobId, rec, title, run = spawnSync) {
   // computer's probe saw that write refused (sandboxSafe). A Codex run (Linux only, by here) rests on its own wall.
   if (rec.agent !== 'codex') {
     const probe = config().sandboxProbe;
-    if (probe?.safe !== true || probe.push !== true || !p.probe || probe.version !== p.probe)
+    if (
+      probe?.safe !== true ||
+      probe.push !== true ||
+      !provenLaunch(probe.launch) ||
+      !p.probe ||
+      probe.version !== p.probe
+    )
       return { why: 'sandbox unproven' };
   }
   // The one credential: gh's own, named here (gh opens the pull request too); a gh path a shell can't take as it is
@@ -6581,8 +6801,59 @@ export async function tick(now = Date.now()) {
   }
 }
 
+/** Whether a process with this id is running (one of another user's counts). */
+const running = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === 'EPERM';
+  }
+};
+/**
+ * What a launch probe cut short left behind (R-639): its job with launchd, which would start it again for good, its
+ * folders, their apps' registrations and its marks in the home folder. Each names the process that made it; one still
+ * running keeps its own.
+ */
+function sweepLaunches(run) {
+  const dead = (name, re) => {
+    const m = re.exec(name);
+    return !!m && !running(Number(m[1]));
+  };
+  const names = (d) => {
+    try {
+      return readdirSync(d);
+    } catch {
+      return [];
+    }
+  };
+  // Each on its own: one that can't be removed stays, and never stops the runner's start.
+  const remove = (path, recursive) => {
+    try {
+      rmSync(path, { recursive, force: true });
+    } catch {}
+  };
+  const quiet = { stdio: 'ignore', timeout: 30_000 };
+  const mac = process.platform === 'darwin';
+  if (mac) {
+    const list = run(launchctlOf(), ['list'], { encoding: 'utf8', timeout: 30_000 });
+    for (const line of String(list.stdout ?? '').split('\n')) {
+      const label = line.split('\t')[2] ?? '';
+      if (label.startsWith(LAUNCH_LABEL) && dead(label.slice(LAUNCH_LABEL.length), /^(\d+)\./))
+        run(launchctlOf(), ['remove', label], quiet);
+    }
+  }
+  for (const n of names(join(HOME, 'probe')))
+    if (dead(n, /^(?:sandbox|launch)-(\d+)-/)) {
+      const app = join(HOME, 'probe', n, 'probe.app');
+      if (mac && existsSync(app)) run(lsregisterOf(), ['-u', app], quiet);
+      remove(join(HOME, 'probe', n), true);
+    }
+  for (const n of names(homedir()))
+    if (dead(n, /^\.merle-sandbox-probe-(?:launched-)?(\d+)-/)) remove(join(homedir(), n), false);
+}
 /** What a wall try a crash cut short left behind (65): its canary folder, its look folder, its file in a run's folder. */
-export function sweepWallTries() {
+export function sweepWallTries(run = spawnSync) {
   const gone = (dir, prefix) => {
     try {
       for (const n of readdirSync(dir))
@@ -6591,6 +6862,7 @@ export function sweepWallTries() {
   };
   gone(HOME, CANARY_TRY);
   gone(tmpdir(), LOOK_TRY);
+  sweepLaunches(run);
   // A copy of Codex's settings with no run left to serve (46): its record gone, or told. A start in flight names its copy
   // in its record before making it, so its copy is never taken.
   try {
