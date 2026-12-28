@@ -8,7 +8,7 @@
 // Rhesa can answer a permission prompt. A job carries a request's reference, never a task's words: the
 // task is this file's own fixed text. Every job is logged here and in Rhesa; if the local log can't be written, no work.
 //
-// Commands: install [--container], uninstall, pair [--expect <fingerprint>], unpair, allow <path> [--mode plan|default|acceptEdits] [--confirm], deny <path>,
+// Commands: install [--container], uninstall, pair [--expect <fingerprint>], unpair, allow <path> [--mode plan|default|acceptEdits|auto|bypassPermissions] [--confirm], deny <path>,
 // list, pause, resume, status, log, run (what the login item runs), hooks codex|cursor [off] (session hookup for them).
 //
 // It also carries a hooked-up session's pause from Rhesa to this Mac (docs/sessions.md, Pause): the session's own pause
@@ -5117,6 +5117,23 @@ export function applyFaceId(f, pin, now = Date.now()) {
   return true;
 }
 
+/**
+ * The mode each allowed product's folders allow, said with each look (`allows=<product>:<mode>,…`, R-641) so a Start can
+ * say before the press that it will ask here: a mode's own name, never a folder, and only where every folder of the
+ * product allows the same, so it's never a guess.
+ */
+export function allowsSaid(repos) {
+  const by = new Map();
+  for (const r of repos) {
+    const m = MODES.includes(r.mode) ? r.mode : null;
+    by.set(r.product, !by.has(r.product) || by.get(r.product) === m ? m : null);
+  }
+  return [...by]
+    .filter(([, m]) => m)
+    .map(([p, m]) => `${p}:${m}`)
+    .join(',');
+}
+
 /** One look for jobs: each is checked, logged here and in Rhesa, and started or refused. */
 export async function once(now = Date.now(), wait = 25) {
   let pin = kept();
@@ -5136,7 +5153,7 @@ export async function once(now = Date.now(), wait = 25) {
         Object.entries(codexStates(c))
           .map(([p, s]) => `${p}:${s}`)
           .join(','),
-      )}${SELF ? `&runner=${SELF}` : ''}&room=${why}`,
+      )}${SELF ? `&runner=${SELF}` : ''}&room=${why}&allows=${encodeURIComponent(allowsSaid(c.repos))}`,
       {
         // Its wait and a full minute more: Rhesa marks a stop or a job delivered before it answers, so a look given up
         // too soon could lose one. A reply lost on the way (the connection or the Worker gone) still can, as before.
@@ -7026,7 +7043,7 @@ async function main(argv) {
     default:
       console.log(`${me()} <command>`);
       console.log(
-        'install | pair | allow <folder> [--product <id>] [--mode plan|default|acceptEdits] [--confirm] | deny <folder> |',
+        'install | pair | allow <folder> [--product <id>] [--mode plan|default|acceptEdits|auto|bypassPermissions] [--confirm] | deny <folder> |',
       );
       console.log(
         'list | pause | resume | log | unpair | uninstall | hooks codex|cursor [off] | reading on [--except <folder>]|off|show <id>',

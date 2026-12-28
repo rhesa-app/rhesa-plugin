@@ -1374,6 +1374,8 @@ export const PERSONAL = new Set([
   'cuentas',
   'home',
 ]);
+/** Folders of a person's own files: nothing beside a session under one shows. */
+const OWN_FILES = new Set(['desktop', 'documents', 'downloads', 'library', 'pictures', 'movies', 'music']);
 /** A path part that reads like an opaque id: a long run of hex, letters mixed with digits, or six digits and more. */
 const opaque = (seg) =>
   seg
@@ -1437,16 +1439,24 @@ export function insideFolder(base, p, written = p) {
     return false;
   }
 }
-/** Whether `p` is there on disk, inside `base` once every link is followed, written with no `..`. */
-function thereInside(base, p, written) {
-  if (!base || written.split('/').includes('..')) return false;
-  try {
-    lstatSync(p);
-    const r = relative(realpathSync(base), realpathSync(p));
-    return !r.startsWith('..') && !isAbsolute(r);
-  } catch {
-    return false;
+/**
+ * What `written` is under `base`, each part looked at in turn and none followed (a link can lead out, or to a slow
+ * mount): 'there'; 'new', only its last part not there yet; else null, as for any "..".
+ */
+function reached(base, written) {
+  if (!base) return null;
+  const segs = written.split('/').filter((x) => x && x !== '.');
+  let at = base;
+  for (const [n, seg] of segs.entries()) {
+    if (seg === '..') return null;
+    at = join(at, seg);
+    try {
+      if (lstatSync(at).isSymbolicLink()) return null;
+    } catch (err) {
+      return err?.code === 'ENOENT' && n === segs.length - 1 ? 'new' : null;
+    }
   }
+  return 'there';
 }
 /** Stand-ins the scrubber reads as a plain word, each the same length: never in a command already (checked). */
 const FILL = 'rhzq';
@@ -1486,9 +1496,26 @@ function shownLine(l, s, where, typed = false, shell = null, labelled = true) {
   // A command's row: a folder goes under a label (or keeps its "./") only where the shell is read with certainty
   // (sureAt); anywhere else that path counts as outside.
   const unsure = (at) => !!shell && !sureAt(shell, l, at);
-  // Whether a path is there is read on its plain head: inside one quote a quote of the other kind or a bracket ends
-  // what a program reads as the path (require('…')). Its ".." and where it leads are read on the whole word.
+  // A path's plain head: what a space, a quote, a bracket or a shell sign would end.
   const head = (w) => /^[^\s'"`;&|<>():]*/.exec(w)?.[0] ?? '';
+  // The word at `at` as the shell splits it, up to the first unquoted operator, when what's checked is the whole of it:
+  // nothing quoted into it cuts a path ("../a;x/y" is checked as neither), in a row of plain ASCII, so no other space
+  // splits it.
+  const wholeWord = (at) => {
+    const p = pathFrom(at);
+    return p !== null && head(p) === p && !/[^\x20-\x7e\t]/.test(l) ? p : null;
+  };
+  const project = (() => {
+    try {
+      return where.project ? realpathSync(where.project) : '';
+    } catch {
+      return '';
+    }
+  })();
+  // Whether the word after the project's label is a path that is there: the whole of it, save quotes and brackets that
+  // close the program's own words around it (require('…')), nothing a path could go on through.
+  const isThere = (word) =>
+    /^['")\]]*$/.test(word.slice(head(word).length)) && reached(project, head(word)) === 'there';
   // A line that already holds a label's words could read as a folder it isn't: never allowed from Rhesa.
   const looksLabelled = typed || LABEL_LIKE.test(l);
   if (looksLabelled) why.add('label');
@@ -1543,33 +1570,32 @@ function shownLine(l, s, where, typed = false, shell = null, labelled = true) {
         else
           add(at, end, 'label', {
             label,
-            slash: !(
-              (label === 'scratch' ||
-                (label === 'project' && thereInside(p, `${p}${head(rest)}`, head(rest)))) &&
-              plainPath(rest)
-            ),
+            slash: !((label === 'scratch' || (label === 'project' && isThere(rest))) && plainPath(rest)),
           });
       }
     }
-    // A path written from the session's folder ("./node_modules/.bin/vitest") that is there, inside it, and names no
-    // person or id: its "./" keeps the scrubber from reading its parts as ids, so they read as words, keys and numbers
+    // A path written from the session's folder ("./node_modules/.bin/vitest") that is there, inside it, or a file not
+    // made yet in a folder that is, and names no person or id: its "./" keeps the scrubber from reading its parts as ids, so they read as words, keys and numbers
     // still found.
     if (where.project)
       for (const m of l.matchAll(new RegExp(String.raw`${PATH_START}\.(?=/)`, 'g'))) {
         const at = m.index ?? 0;
-        const p = pathFrom(at);
         if (unsure(at)) {
           why.add('outside');
           continue;
         }
-        if (
-          p !== null &&
-          startsPath(l, at) &&
-          !p.split('/').includes('..') &&
-          thereInside(where.project, resolve(where.project, head(p)), head(p)) &&
-          plainPath(p)
-        )
-          add(at, at + 1, 'keep');
+        const p = wholeWord(at);
+        if (p !== null && startsPath(l, at) && reached(project, p) && plainPath(p)) add(at, at + 1, 'keep');
+      }
+    // One folder up ("../app.reviews/notes.md"), in a command read with certainty: a path that is there, inside the
+    // folder that holds the session's folder (never one that holds a home), and names no person or id. The words stay as
+    // typed, no label stands for a folder, so what runs is what shows.
+    if (where.up && shell && sureStart(shell))
+      for (const m of l.matchAll(new RegExp(String.raw`${PATH_START}\.\.(?=/)`, 'g'))) {
+        const at = m.index ?? 0;
+        const p = wholeWord(at);
+        if (p === null || !startsPath(l, at) || SHELL_UNSURE.test(l.slice(0, at))) continue;
+        if (reached(where.up, p.slice(3)) === 'there' && plainPath(p)) add(at, at + 2, 'keep');
       }
     // Claude Code's own address in a commit's trailer, exactly as it is written there.
     for (const m of l.matchAll(/(?<![\w.+%-])noreply@anthropic\.com(?![\w.-])/g))
@@ -1679,6 +1705,27 @@ export function promptWords(tool, input, scrubber, cwd = '', place = {}) {
   const sameHome =
     !!envHome && !!ownHome && envHome.st.dev === ownHome.st.dev && envHome.st.ino === ownHome.st.ino;
   const where = placeOf(cwd, { scratch: place?.scratch, home: sameHome ? ownHome.h : '' });
+  // The real folder "../" reaches from the session's folder; none when it holds a home, or when it or a folder above it
+  // names people or is a place for a person's own files: read below every home it's in, or whole when it's in none.
+  where.up = (() => {
+    try {
+      const d = dirname(realpathSync(where.project));
+      const below = homes.map((m) => relative(m?.real ?? d, d)).filter((r) => r && !r.startsWith('..'));
+      const names = (below.length ? below : [d]).flatMap((r) => r.split('/'));
+      const own = (n) => PERSONAL.has(n.toLowerCase()) || OWN_FILES.has(n.toLowerCase());
+      if (!where.beside || names.some(own)) return '';
+      const up = statSync(d);
+      for (const m of homes)
+        for (let h = m.real; ; h = dirname(h)) {
+          const x = statSync(h);
+          if (x.dev === up.dev && x.ino === up.ino) return '';
+          if (h === dirname(h)) break;
+        }
+      return d;
+    } catch {
+      return '';
+    }
+  })();
   /** Whether this disk entry is one of the homes. */
   const isHome = (x) => homes.some((m) => m && m.st.dev === x.dev && m.st.ino === x.ino);
   // A file as it reads inside the session's folder, never the folders above it (they can hold a person's name).
