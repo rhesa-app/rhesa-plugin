@@ -3145,12 +3145,110 @@ export function guardRefusal(input, wt) {
  * hold a link out of it (linksOut).
  */
 /**
+ * The sandbox settings known here (Claude Code's settings reference, read 28 Dec 2026), each with when it opens the
+ * sandbox (`own`: the file is the repo's or the worktree's). A value of the wrong type opens it, and so does a key that
+ * isn't here: a later version's key is read as the worst it could be.
+ */
+const plain = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
+const bool = (x) => typeof x !== 'boolean';
+const list = (x) => !Array.isArray(x);
+const record = (x) => !plain(x);
+const notFalse = (x) => x !== false;
+const notEmpty = (x) => !Array.isArray(x) || x.length > 0;
+const any = () => true;
+/** A program the sandbox is pointed at, which may run outside it: the person's or an admin's to name, not the repo's. */
+const helper = (type) => (x, own) => own || !type(x);
+/** Credentials named to the sandbox: from the repo, only kept from it; masked or sent on to a host, it opens it. */
+const creds = (x, own) =>
+  !Array.isArray(x) || (own && x.some((e) => !plain(e) || e.mode !== 'deny' || e.injectHosts !== undefined));
+/** The key in `x` that opens the sandbox under `rules`, or ''. */
+const opens = (rules, x, own) => {
+  if (x === undefined) return '';
+  if (!plain(x)) return '(type)';
+  for (const [k, v] of Object.entries(x)) {
+    // A key named "" still has to read as a key.
+    if (!Object.hasOwn(rules, k)) return k.slice(0, 60) || '(empty key)';
+    const why = rules[k](v, own);
+    if (why) return typeof why === 'string' ? `${k}.${why}` : k;
+  }
+  return '';
+};
+/** How requests are signed or read on the way (`type` else): set at all by the repo, it opens it; an empty list doesn't. */
+const theirs = (type) => (x, own) => (own ? !(Array.isArray(x) && !x.length) : type(x));
+const under = (rules) => (x, own) => opens(rules, x, own);
+const SANDBOX_KEYS = {
+  enabled: (x) => x !== true,
+  failIfUnavailable: bool,
+  autoAllowBashIfSandboxed: bool,
+  ignoreViolations: record,
+  ripgrep: helper(plain),
+  bwrapPath: helper((x) => typeof x === 'string'),
+  socatPath: helper((x) => typeof x === 'string'),
+  allowUnsandboxedCommands: notFalse,
+  excludedCommands: notEmpty,
+  enableWeakerNestedSandbox: notFalse,
+  enableWeakerNetworkIsolation: notFalse,
+  allowAppleEvents: notFalse,
+  allowNestedUserNamespaces: notFalse,
+  allowNewRepositories: notFalse,
+  filesystem: under({
+    allowWrite: notEmpty,
+    allowRead: notEmpty,
+    disabled: notFalse,
+    denyWrite: list,
+    denyRead: list,
+    ask: list,
+    allowManagedReadPathsOnly: bool,
+  }),
+  credentials: under({
+    preset: (x) => x !== 'standard',
+    allowPlaintextInject: notFalse,
+    files: creds,
+    envVars: creds,
+    awsPairs: theirs(list),
+    sigv4: theirs(record),
+  }),
+  // allowedDomains and allowLocalBinding are ordinary development settings: a known limit (docs/runner.md).
+  network: under({
+    allowedDomains: list,
+    deniedDomains: list,
+    strictAllowlist: bool,
+    allowManagedDomainsOnly: bool,
+    allowLocalBinding: bool,
+    tlsTerminate: theirs(record),
+    allowUnixSockets: notEmpty,
+    allowAllUnixSockets: notFalse,
+    allowMachLookup: notEmpty,
+    httpProxyPort: any,
+    socksProxyPort: any,
+  }),
+};
+/**
+ * The permission rules that open the sandbox: more folders, or an edit rule reaching outside the worktree, which Claude
+ * Code adds to the sandbox's writable folders. `/x` is the project's own folder in the repo's files and outside it in
+ * the person's. WebFetch domains join its allowed hosts, a known limit as allowedDomains is.
+ */
+const permits = (p, own) => {
+  if (p === undefined) return '';
+  if (!plain(p)) return 'permissions';
+  for (const k of ['allow', 'deny', 'ask', 'additionalDirectories'])
+    if (p[k] !== undefined && !(Array.isArray(p[k]) && p[k].every((e) => typeof e === 'string')))
+      return `permissions.${k}`;
+  if (p.additionalDirectories?.length) return 'permissions.additionalDirectories';
+  const out = (p.allow ?? []).some((rule) => {
+    const path = /^\s*(?:Edit|Write|MultiEdit|NotebookEdit)\s*\((.*)\)\s*$/s.exec(rule)?.[1]?.trim();
+    if (path === undefined) return false;
+    // With `$`, a quote or a brace, how Claude Code expands it isn't known: read as outside.
+    return /^~|[$"'`{]/.test(path) || path.startsWith(own ? '//' : '/') || path.split('/').includes('..');
+  });
+  return out ? 'permissions.allow' : '';
+};
+/**
  * Whether any settings Claude Code loads for a run besides the runner's own (managed, the person's, the repo's and the
- * worktree's, shared and local) opens its Bash sandbox: off, its escape on, a weaker nested one, commands run outside
- * it (`excludedCommands`), a local socket it may reach (a container engine's would write anywhere), more folders it may
- * write (`filesystem.allowWrite`, `additionalDirectories`). Lists add up
- * across sources, so the runner's own settings can't take them back: such a run gets no strong mode, so no push (the
- * independent read of 22 Dec 2026). A file there that can't be read as settings counts as opening it.
+ * worktree's, shared and local) opens its Bash sandbox (SANDBOX_KEYS, permits): false, or the file and the key, never
+ * its value. Lists add up across sources, so the runner's own settings can't take them back: such a run gets no strong
+ * mode, so no push (the independent read of 22 Dec 2026). A file there that can't be read as settings counts as opening
+ * it. Managed drop-in folders aren't read.
  */
 export function sandboxLoosened(repo, wt, userSettings = userSettingsPath()) {
   const managed =
@@ -3158,39 +3256,26 @@ export function sandboxLoosened(repo, wt, userSettings = userSettingsPath()) {
       ? '/Library/Application Support/ClaudeCode/managed-settings.json'
       : '/etc/claude-code/managed-settings.json';
   const files = [
-    managed,
-    userSettings,
-    join(dirname(userSettings), 'settings.local.json'),
-    ...[repo, wt].flatMap((d) => [
-      join(d, '.claude', 'settings.json'),
-      join(d, '.claude', 'settings.local.json'),
-    ]),
+    ...[managed, userSettings, join(dirname(userSettings), 'settings.local.json')].map((f) => [f, false]),
+    ...[repo, wt].flatMap((d) =>
+      ['settings.json', 'settings.local.json'].map((n) => [join(d, '.claude', n), true]),
+    ),
   ];
-  const some = (x) => Array.isArray(x) && x.length > 0;
-  return files.some((f) => {
-    let raw;
+  for (const [file, own] of files) {
+    let c;
     try {
-      raw = readFileSync(f, 'utf8');
+      c = JSON.parse(readFileSync(file, 'utf8'));
     } catch (err) {
-      return err?.code !== 'ENOENT';
+      if (err?.code === 'ENOENT') continue;
+      return { file, key: '(unreadable)' };
     }
-    try {
-      const c = JSON.parse(raw);
-      const { sandbox: sb = {} } = c ?? {};
-      return (
-        sb.enabled === false ||
-        sb.allowUnsandboxedCommands === true ||
-        sb.enableWeakerNestedSandbox === true ||
-        sb.network?.allowAllUnixSockets === true ||
-        some(sb.network?.allowUnixSockets) ||
-        some(sb.excludedCommands) ||
-        some(sb.filesystem?.allowWrite) ||
-        some(c?.permissions?.additionalDirectories)
-      );
-    } catch {
-      return true;
-    }
-  });
+    if (!plain(c)) return { file, key: '(type)' };
+    const { sandbox, permissions } = c;
+    const inBox = opens(SANDBOX_KEYS, sandbox, own);
+    const key = inBox ? `sandbox.${inBox}` : permits(permissions, own);
+    if (key) return { file, key };
+  }
+  return false;
 }
 export function runSettings(
   job,
@@ -3212,7 +3297,11 @@ export function runSettings(
     // the denies below hold for edits, commands and reads alike (#669's reviews): whole folders, never file by file. A
     // path a rule can't name exactly gives no rule, and the run asks for each command.
     if (!sandboxWorks() || !sandboxSafe()) return null;
-    if (sandboxLoosened(repo, wt, userSettings)) return null;
+    const loose = sandboxLoosened(repo, wt, userSettings);
+    if (loose) {
+      log({ event: 'sandbox opened by settings', job: job.id, ...loose });
+      return null;
+    }
     const home = realish(homedir());
     const conf = realish(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'));
     const json = process.env.CLAUDE_CONFIG_DIR ? `${conf}/.claude.json` : `${home}/.claude.json`;
@@ -3385,6 +3474,10 @@ export function runSettings(
       sandbox: {
         enabled: true,
         allowUnsandboxedCommands: false,
+        // On a Mac either lets a command reach outside the sandbox. A list (allowMachLookup) can't be taken back from
+        // here: sandboxLoosened reads it.
+        allowAppleEvents: false,
+        enableWeakerNetworkIsolation: false,
         network: { allowedDomains: domainsFor(job, wt) },
       },
       env: {
