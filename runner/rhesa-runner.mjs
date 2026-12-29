@@ -4880,9 +4880,19 @@ export function codexStates(c, run = spawnSync, platform = codexPlatform()) {
 }
 /** A Codex run's limit: past it, it is stopped (docs/runner.md, Codex). */
 export const CODEX_MS = 4 * 3_600_000;
-/** When a process began, as `ps` says it: with its id, what tells it from a later one that took the same id. */
-const startOf = (pid, run = spawnSync) => {
+/**
+ * When a process began: with its id, what tells it from a later one that took the same id. On a Mac as `ps` says it. On
+ * Linux by the kernel's own count since this boot: `ps` adds that to a boot time that moves by a second as the clock is
+ * set, so asked twice it gives one process two start times, and a run still going would be taken for gone.
+ */
+export const startOf = (pid, run = spawnSync) => {
   try {
+    if (process.platform === 'linux') {
+      const boot = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+      // Its name, in brackets, may hold anything: the numbers follow the last one. The start is the 22nd of them all.
+      const ticks = readFileSync(`/proc/${pid}/stat`, 'utf8').split(')').at(-1)?.trim().split(' ')[19];
+      return boot && /^\d+$/.test(ticks ?? '') ? `${boot} ${ticks}` : null;
+    }
     const out = run('ps', ['-o', 'lstart=', '-p', String(pid)], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
