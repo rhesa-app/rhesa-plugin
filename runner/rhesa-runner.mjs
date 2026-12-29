@@ -27,6 +27,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  opendirSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -2513,22 +2514,44 @@ export const DOT_HELD = (f) =>
     .split('/')
     .some((x) => x.startsWith('.') || DEPS.includes(x.toLowerCase()) || isAgentFile(x));
 /** Git's id for a file or link as it is on disk, in the repo's own hash (sha1, or sha256 for 64-letter ids). */
-const blobOf = (f, isLink, algo) => {
-  let b;
-  if (isLink) b = Buffer.from(readlinkSync(f));
-  else {
-    // Opened as it was listed, a plain file: a link or a pipe swapped in since throws (and holds), never followed or
-    // waited on (the read's Low 1).
-    const fd = openSync(f, fsc.O_RDONLY | fsc.O_NONBLOCK | fsc.O_NOFOLLOW);
-    try {
-      if (!fstatSync(fd).isFile()) throw Error('not a file');
-      b = readFileSync(fd);
-    } finally {
-      closeSync(fd);
-    }
+const blobOf = (f, isLink, algo, size, until) =>
+  // Opened as it was listed, a plain file: a link or a pipe swapped in since throws (and holds), never followed or
+  // waited on (the read's Low 1).
+  isLink ? idOf(readlinkSync(f, { encoding: 'buffer' }), algo) : fileId(f, algo, size, until);
+/** One folder's entries, one at a time: a run may leave millions in one, too many to hold at once. */
+function* entriesOf(dir, encoding = 'utf8') {
+  const d = opendirSync(dir, { encoding });
+  try {
+    for (let e = d.readSync(); e; e = d.readSync()) yield e;
+  } finally {
+    d.closeSync();
   }
-  return createHash(algo).update(`blob ${b.length}\0`).update(b).digest('hex');
-};
+}
+const piece = Buffer.allocUnsafe(1024 * 1024);
+/**
+ * A file's id read in pieces, so its size costs no memory: only at the size it was listed with, and until `until`.
+ * Either left out, it throws.
+ */
+function fileId(f, algo, size, until) {
+  const fd = openSync(f, fsc.O_RDONLY | fsc.O_NONBLOCK | fsc.O_NOFOLLOW);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size !== size) throw Error('not the file listed');
+    const h = createHash(algo).update(`blob ${st.size}\0`);
+    let left = st.size;
+    for (let n = 1; n > 0 && left >= 0; left -= n) {
+      if (!(Date.now() <= until)) throw new Held(TOO_MUCH);
+      n = readSync(fd, piece, 0, piece.length, null);
+      h.update(piece.subarray(0, n));
+    }
+    if (left !== 0) throw Error('changed as it was read');
+    return h.digest('hex');
+  } finally {
+    closeSync(fd);
+  }
+}
+/** Git's id of these bytes as they are. */
+const idOf = (b, algo) => createHash(algo).update(`blob ${b.length}\0`).update(b).digest('hex');
 /**
  * What's on disk in the worktree that the pushed tip doesn't hold as it is, among dot paths and agents' instruction
  * files: untracked, ignored or changed alike, since tools read the folder, not git (the review's High). The folder is
@@ -2536,10 +2559,12 @@ const blobOf = (f, isLink, algo) => {
  * folder) is asked of the base's .gitignore first (`ignored`, given the folders, returns those it ignores, or null):
  * an ignored one is the install's own and isn't walked at all, since packages ship their own instruction files and a
  * person's own install has the same (the lead's call on #669); an unignored one is walked like any other. Null past
- * WALK_MAX or on anything it can't read or ask.
+ * readMax's entries or time, or on anything it can't read or ask; a file past its size is held unread.
  */
 export function heldOnDisk(wt, tip, algo, ignored) {
   const out = [];
+  const max = readMax();
+  const until = Date.now() + max.ms;
   let seen = 0;
   const stack = [['', false]];
   try {
@@ -2547,8 +2572,8 @@ export function heldOnDisk(wt, tip, algo, ignored) {
       const deps = [];
       while (stack.length) {
         const [rel, dotted] = stack.pop();
-        for (const e of readdirSync(join(wt, rel), { withFileTypes: true })) {
-          if (++seen > WALK_MAX) return null;
+        for (const e of entriesOf(join(wt, rel))) {
+          if (++seen > max.entries || Date.now() > until) return null;
           if (!rel && e.name === '.git') continue;
           const p = rel ? `${rel}/${e.name}` : e.name;
           const dot = dotted || e.name.startsWith('.');
@@ -2564,11 +2589,13 @@ export function heldOnDisk(wt, tip, algo, ignored) {
           if (!dot && !isAgentFile(e.name) && !link && t?.mode !== '120000') continue;
           // Only files and links are read; anything else (a pipe would never end a read) counts as held. The mode is
           // compared too: a link and a file with the same bytes have the same id (the review of edc66af76).
+          const { size } = lstatSync(join(wt, p));
           if (
             !t ||
+            size > max.file ||
             !(e.isFile() || link) ||
             link !== (t.mode === '120000') ||
-            t.id !== blobOf(join(wt, p), link, algo)
+            t.id !== blobOf(join(wt, p), link, algo, size, until)
           )
             out.push(p);
         }
@@ -2593,49 +2620,70 @@ const userSettingsPath = () =>
 /**
  * Git with no hook and no fsmonitor, for every call that makes or reads a run's worktree: a repo's hooks (even a
  * tracked folder a relative core.hooksPath names, which comes with the base anyone who can push controls) never run
- * from here (the last pass of 25 Nov).
+ * from here (the last pass of 25 Nov). Git 2.54 on also runs hooks named in its config (`hook.<name>.command`), which
+ * hooksPath doesn't stop: hooksOff, for every call that could run one.
  */
 const NO_HOOKS = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false'];
+/** What only reads, as this file asks it, and so runs no hook. Anything else is given hooksOff first. */
+const READS = ['rev-parse', 'symbolic-ref', 'ls-tree', 'cat-file', 'check-attr', 'diff-index', 'config'];
+/** What asks git for the hooks its config names. */
+const HOOKS_NAMED = ['config', '-z', '--name-only', '--get-regexp', '^hook\\..'];
+/** From its answer, each switched off by name (2.54 has no other way), or null where it can't be said. */
+const hooksOff = (r) => {
+  const keys = String(r.stdout ?? '');
+  if ((r.status !== 0 && r.status !== 1) || keys.includes('\ufffd')) return null;
+  const names = keys.split('\0').map((k) => /^hook\.(.+)\.[^.]+$/s.exec(k)?.[1]);
+  // --config-env, which takes a name with `=` in it; `-c` would cut it there.
+  return [...new Set(names.filter(Boolean))].map((n) => `--config-env=hook.${n}.enabled=RHESA_HOOKS`);
+};
 /**
- * git in a run's worktree, after the run (#1230's third read, 39): against the main repo's record of that worktree
- * (`<repo>/.git/worktrees/<name>`), never through the worktree's own `.git` file, which a run could point anywhere
- * with a config of its own (a filter, fsmonitor) that this computer's git would then follow outside every wall.
+ * The one way git is started once a run has written anything (R-638; a test refuses any other). Git runs programs that
+ * config names (a filter, fsmonitor, a hook) on files it opens, so it is never given a file of a run's: it stands in
+ * `/`, with no worktree, against the git folder it's told by its full path (never a run's own `.git` file, which it
+ * could point anywhere), and takes a file's bytes on stdin (`input`). It reads none of the person's own config,
+ * attributes or ignores, by default places too, unless `person` asks for a plain value by their rules. `ignores` is the one folder it may stand in: this runner's own, holding only copies of .gitignore
+ * files (ignoredHere).
  */
-const worktreeGit = (repoPath, wt, args, o = {}, run = spawnSync) =>
-  run('git', [...NO_HOOKS, ...args], {
-    cwd: wt,
+function gitAfter(gitDir, args, { env = {}, ignores = null, person = false, ...o } = {}, run = spawnSync) {
+  if (ignores && dirname(ignores) !== scratchDir()) throw Error('not this runner’s own folder');
+  const set = [
+    'core.commitGraph=false',
+    'core.useReplaceRefs=false',
+    ...(person ? [] : ['core.attributesFile=/dev/null', 'core.excludesFile=/dev/null']),
+  ].flatMap((v) => ['-c', v]);
+  const given = {
     encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'ignore'],
+    stdio: [o.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
     timeout: 120_000,
+    maxBuffer: 256 * 1024 * 1024,
     ...o,
+    cwd: ignores ?? '/',
     env: {
       ...process.env,
+      RHESA_HOOKS: 'false',
+      GIT_INDEX_FILE: undefined,
       GIT_TERMINAL_PROMPT: '0',
-      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_NOSYSTEM: person ? '0' : '1',
+      GIT_ATTR_NOSYSTEM: person ? '0' : '1',
+      GIT_CONFIG_GLOBAL: person ? process.env.GIT_CONFIG_GLOBAL : '/dev/null',
+      // The real objects, never a replace ref's stand-ins.
       GIT_NO_REPLACE_OBJECTS: '1',
-      GIT_DIR: join(realOf(repoPath), '.git', 'worktrees', basename(wt)),
-      GIT_WORK_TREE: wt,
-      // Nor the person's global config, whose filters (git-lfs) a run's .gitattributes could call (second pass).
-      GIT_CONFIG_GLOBAL: '/dev/null',
+      ...env,
+      GIT_DIR: gitDir,
+      GIT_WORK_TREE: ignores ?? undefined,
     },
-  });
-/**
- * Why git may not open a run's folder: its index names a submodule (`submodule`, a gitlink), or couldn't be read
- * (`unread`, never said to be a submodule); false when it may. Git run on such a folder
- * (`status`, `add`, `diff`) starts git inside the submodule, with the config and attributes it finds there: a run can
- * write those, and a filter they name runs here, outside every wall (R-638's security read, shown on git 2.50.1;
- * `--ignore-submodules=all` stops it for `status`, not for `add`). So no git opens the folder then. Only the index is
- * read here, in the repo's own .git, which a run can't write.
- */
-const holdsSubmodule = (git) => holdsGitlink(git('ls-files', '--stage', '-z'));
-/**
- * Whether git, run as `git` is, could start a filter's program: a `filter.…` setting is in the config it reads, or that
- * couldn't be read. Without one no filter runs, whatever a run's .gitattributes or its files' names say; with one, a
- * run chooses what goes through it (and a program like `python -m …` can load a file the run left), outside every wall:
- * `status` and `add` both read files. So neither is run on a run's folder then.
- */
-const mayFilter = (git) => git('config', '--name-only', '--get-regexp', '^filter\\.').status !== 1;
-/** What `ls-files --stage -z` or `ls-tree -r -z` says: a gitlink (`submodule`), none (false), or no answer (`unread`). */
+  };
+  const git = (a, opts) => run('git', [...NO_HOOKS, ...set, ...a], opts);
+  // This runner's own repos name no hooks: nothing else writes their config, and none other is read there.
+  const verb = args.find((a, i) => !a.startsWith('-') && args[i - 1] !== '-c');
+  if (READS.includes(verb) || inside(gitDir, HOME)) return git(args, given);
+  const asked = git(HOOKS_NAMED, { ...given, input: undefined, encoding: 'utf8' });
+  const off = hooksOff(asked);
+  return off ? git([...off, ...args], given) : { ...asked, status: asked.status || 128 };
+}
+/** The repo's own record of a run's worktree, which no run can write. */
+const gitDirOf = (repoPath, wt) => join(realOf(repoPath), '.git', 'worktrees', basename(wt));
+/** What `ls-tree -r -z` says: a gitlink (`submodule`), none (false), or no answer (`unread`). */
 const holdsGitlink = (r) =>
   r.status !== 0
     ? 'unread'
@@ -2697,13 +2745,16 @@ export function prepareWorktree(job, repoPath, run = spawnSync) {
   const name = worktreeOf(job);
   const wt = join(repo, '.claude', 'worktrees', name);
   if (existsSync(wt)) return null;
+  let off = [];
   const git = (...args) =>
-    run('git', [...NO_HOOKS, '-C', repo, ...args], {
+    run('git', [...NO_HOOKS, ...off, '-C', repo, ...args], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 60_000,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', RHESA_HOOKS: 'false' },
     });
+  off = hooksOff(git(...HOOKS_NAMED));
+  if (!off) return null;
   if (
     git('fetch', '--quiet', '--no-tags', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`)
       .status !== 0
@@ -2715,8 +2766,21 @@ export function prepareWorktree(job, repoPath, run = spawnSync) {
   if (git('worktree', 'add', '-q', '-b', `worktree-${name}`, wt, commit).status !== 0) return null;
   return { wt: realOf(wt), commit };
 }
-/** Entries walked in a worktree, at most: past it, it counts as holding a link. */
-const WALK_MAX = 200_000;
+/**
+ * What this runner reads of a run's folder at most, else the run is held (`too much`): a run could leave thousands of
+ * huge empty files, and reading them would stall this runner, or end it, again at each restart. Entries walked, one changed file's
+ * bytes, all of theirs, how many, all .gitignore files' bytes, and the time to read the folder (three times that to
+ * store the changed files: a git for each). A file at the size it began with may be larger; the time bounds it.
+ */
+const readMax = () => ({
+  entries: 200_000,
+  file: 100e6,
+  all: 500e6,
+  changed: 2000,
+  ignores: 4e6,
+  ms: 60_000,
+  ...(TESTING && process.env.RHESA_READ_MAX ? JSON.parse(process.env.RHESA_READ_MAX) : {}),
+});
 /**
  * Whether the worktree could hold a link out of it: a link in the commit it was made at (git mode 120000), one on disk
  * in it now (made by a hook or a tool at checkout), folders Claude Code links in (any `worktree` setting but baseRef,
@@ -2799,7 +2863,7 @@ const linksOut = (repo, made, userSettings) => {
     while (stack.length) {
       const d = stack.pop();
       for (const e of readdirSync(d, { withFileTypes: true })) {
-        if (++seen > WALK_MAX) return true;
+        if (++seen > readMax().entries) return true;
         if (d === made.wt && e.name === '.git') continue;
         if (e.isSymbolicLink() && !linkStaysIn(join(d, e.name), made.wt)) return true;
         if (e.isDirectory()) stack.push(join(d, e.name));
@@ -4546,7 +4610,7 @@ const codexKey = (run) => {
   } catch {}
   return `${path}|${mtime}|${codexReady(run)}`;
 };
-/** Whether git here takes --attr-source (2.41 on), which a Mac run's commit needs (commitCopy): said before a run. */
+/** Whether git here takes --attr-source (2.41 on), which a Codex run's commit needs (commitRun): said before a run. */
 const takesAttrSource = (run) =>
   run('git', ['--attr-source=HEAD', 'version'], { cwd: homedir(), stdio: 'ignore', timeout: 10_000 })
     .status === 0;
@@ -4589,6 +4653,8 @@ export function macProfileHolds(run = spawnSync, now = Date.now()) {
 export function wallApplied(name, wt, since, until, home = codexHome(), ended = () => false) {
   const root = join(home, 'sessions');
   for (;;) {
+    // Asked before the look: a run that wrote its record and ended since the last one is judged by that record.
+    const over = Date.now() >= until || ended();
     const seen = [];
     const walk = (d, depth) => {
       let names = [];
@@ -4639,7 +4705,7 @@ export function wallApplied(name, wt, since, until, home = codexHome(), ended = 
       }
     }
     // Past its time, or ended with no record (an exec that refused its flags, say): it didn't apply it.
-    if (Date.now() >= until || ended()) return false;
+    if (over) return false;
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
   }
 }
@@ -4746,9 +4812,11 @@ export function codexStates(c, run = spawnSync, platform = codexPlatform()) {
         ? macProven()
           ? macProfileHolds(run)
           : 'proof'
-        : wallHolds(run, platform)
-          ? 'ok'
-          : 'wall';
+        : !wallHolds(run, platform)
+          ? 'wall'
+          : takesAttrSource(run)
+            ? 'ok'
+            : 'git';
   const base = held === 'old' ? 'none' : held !== 'ok' ? held : !codexRhesa(run) ? 'mcp' : 'ok';
   const out = {};
   for (const r of c.repos) {
@@ -4792,10 +4860,15 @@ const codexAlive = (rec, run = spawnSync) => {
 };
 /** A run's worktree and branch let go once nothing in them is kept: no commit made and nothing changed there. */
 function dropWorktree(repoPath, wt, branch, run = spawnSync) {
-  const git = (...a) =>
-    run('git', [...NO_HOOKS, '-C', realOf(repoPath), ...a], { stdio: 'ignore', timeout: 60_000 });
+  const git = (...a) => gitAfter(join(realOf(repoPath), '.git'), a, { timeout: 60_000 }, run);
+  // The folder is taken away here (a link in it is never followed), so git only forgets it.
+  try {
+    rmSync(wt, { recursive: true, force: true });
+  } catch {
+    return;
+  }
   git('worktree', 'remove', '--force', wt);
-  git('branch', '-D', branch);
+  if (branch) git('branch', '-D', branch);
 }
 
 /**
@@ -4855,7 +4928,20 @@ export function startCodex(
         ? CODEX_NOT.submodule
         : CODEX_NOT.submoduleOnly,
     );
-  if (linksOut(realOf(repo.path), made, null)) throw refuse('the repo holds a link out of the run’s folder');
+  // Each file as the checkout left it, for noteOf; and why it can't be read, where that has words of its own.
+  const folder = () => readFolder(made.wt, made.commit.length === 64 ? 'sha256' : 'sha1');
+  const unread = (err) =>
+    err.message === NOT_UTF8 ? CODEX_NOT.names : err.message === TOO_MUCH ? CODEX_NOT.large : null;
+  if (linksOut(realOf(repo.path), made, null)) {
+    let why = null;
+    // A folder it couldn't walk counts as holding a link: the real reason first.
+    try {
+      folder();
+    } catch (err) {
+      why = unread(err);
+    }
+    throw refuse(why ?? 'the repo holds a link out of the run’s folder');
+  }
   const own = run(
     'git',
     [...NO_HOOKS, '-C', realOf(repo.path), 'ls-tree', '--name-only', made.commit, '.codex'],
@@ -4951,6 +5037,13 @@ export function startCodex(
             ...codexRunFlags(rhesa),
             task,
           ];
+    // What the checkout left, file by file: at the end, whatever differs is the run's (changedSince).
+    const files = join(dir, `${job.id}.files`);
+    try {
+      writeFileSync(files, JSON.stringify(noteOf(folder())), { mode: 0o600 });
+    } catch (err) {
+      throw refuse(unread(err) ?? 'couldn’t keep a record of it on this computer');
+    }
     // What could redirect its commit and push, summed before it starts: never after, where the run could have moved it.
     const gitFiles = codexGitSum(repo.path, made.wt);
     const gitConfig = gitConfigSum(repo.path);
@@ -4969,12 +5062,10 @@ export function startCodex(
     // else it is stopped, its process group and all, and nothing of it is committed.
     const recordMs = (TESTING && Number(process.env.RHESA_WALL_RECORD_MS)) || 120_000;
     if (name && !wallApplied(name, made.wt, began, began + recordMs, codexHome(), () => existsSync(exit))) {
-      killTree(pid, run);
-      log({ event: 'codex wall not applied', job: job.id });
-      // Its folder goes only while nothing could have pointed git elsewhere; else it stays, for a person to look at.
-      if (codexGitSum(repo.path, made.wt) === gitFiles && gitConfigSum(repo.path) === gitConfig)
-        throw refuse(CODEX_NOT.applied);
-      throw Error(CODEX_NOT.applied);
+      const ended = killTree(pid, run);
+      log({ event: 'codex wall not applied', job: job.id, ended });
+      // Its folder stays, as tidyCodex leaves every Mac run's: a process that left the tree may still be writing there.
+      throw Error(ended ? CODEX_NOT.applied : CODEX_NOT.going);
     }
     const short = pid.toString(16).padStart(4, '0').slice(-12);
     try {
@@ -4994,6 +5085,7 @@ export function startCodex(
           commit: made.commit,
           config: gitConfig,
           files: gitFiles,
+          began: files,
           remote: repo.remote,
           base: job.base,
         },
@@ -5014,8 +5106,11 @@ export function startCodex(
  * 76): its group, then each descendant by `pgrep -P`, until none is left. Whether none is left.
  */
 export function killTree(pid, run = spawnSync) {
+  let unsaid = false;
   const kids = (p) => {
     const r = run('pgrep', ['-P', String(p)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    // 1 is none; anything else is no answer.
+    if (r.status !== 0 && r.status !== 1) unsaid = true;
     return r.status === 0
       ? String(r.stdout)
           .split('\n')
@@ -5024,6 +5119,9 @@ export function killTree(pid, run = spawnSync) {
       : [];
   };
   for (let round = 0; round < 5; round++) {
+    // A process just killed is still there for a moment.
+    if (round) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50); // honesty: no stage; a wait to look again
+    unsaid = false;
     const all = [];
     const walk = (p) => {
       for (const k of kids(p)) {
@@ -5041,6 +5139,7 @@ export function killTree(pid, run = spawnSync) {
       } catch {}
     if (
       !kids(pid).length &&
+      !unsaid &&
       !all.some((p) => {
         try {
           process.kill(p, 0);
@@ -5068,7 +5167,10 @@ const CODEX_NOT = {
   unread: 'git couldn’t read the repo',
   git: 'git on this computer is older than 2.41',
   perl: 'perl isn’t on this computer',
-  applied: 'Codex didn’t say it applied Rhesa’s wall, so it was stopped and nothing of it is kept',
+  names: 'a file or folder name in the repo isn’t UTF-8',
+  large: 'the repo is too large for Rhesa to read',
+  applied: 'Codex didn’t say it applied Rhesa’s wall, so it was stopped and nothing of it was committed',
+  going: 'Codex didn’t say it applied Rhesa’s wall, and not all of it could be stopped',
 };
 
 /**
@@ -5277,7 +5379,7 @@ export function restartJob(r, repo) {
   } catch {}
   const own = join(realOf(root), name);
   if (!folder?.isDirectory() || realOf(wt) !== own) throw Error('not in its own worktree');
-  const on = worktreeGit(repo.path, wt, ['rev-parse', '--abbrev-ref', 'HEAD']);
+  const on = gitAfter(gitDirOf(repo.path, wt), ['rev-parse', '--abbrev-ref', 'HEAD']);
   if (on.status !== 0 || String(on.stdout).trim() !== `worktree-${name}`)
     throw Error('not in its own worktree');
   if (
@@ -5288,7 +5390,7 @@ export function restartJob(r, repo) {
     throw Error('not in its own worktree');
   if (typeof s.sessionId !== 'string' || !/^[A-Za-z0-9-]{8,64}$/.test(s.sessionId))
     throw Error('no session to resume');
-  const head = worktreeGit(repo.path, wt, ['rev-parse', 'HEAD']);
+  const head = gitAfter(gitDirOf(repo.path, wt), ['rev-parse', 'HEAD']);
   const commit = head.status === 0 ? String(head.stdout).trim() : '';
   // A strong run resumes with its own fresh cache and every setting a start has; none to give, it asks (modeFlags).
   const cache = STRONG.includes(rec.mode) ? runCache() : null;
@@ -5758,20 +5860,7 @@ function stagedIn(gitDir, run, own) {
     } finally {
       closeSync(fd);
     }
-    r = run('git', [...NO_HOOKS, 'ls-files', '-z', '--stage'], {
-      cwd: homedir(),
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 120_000,
-      maxBuffer: 256 * 1024 * 1024,
-      env: {
-        ...process.env,
-        GIT_DIR: own,
-        GIT_INDEX_FILE: join(at, 'index'),
-        GIT_CONFIG_NOSYSTEM: '1',
-        GIT_CONFIG_GLOBAL: '/dev/null',
-      },
-    });
+    r = gitAfter(own, ['ls-files', '-z', '--stage'], { env: { GIT_INDEX_FILE: join(at, 'index') } }, run);
   } catch {
     return null;
   } finally {
@@ -5786,68 +5875,76 @@ function stagedIn(gitDir, run, own) {
       .map((m) => [m[3], { id: m[2], mode: m[1] }]),
   );
 }
+/** Names a disk, or git on it, may read as `.git`: other cases, and with letters some disks leave out. */
+const dotGit = (n) => /^\.git$/i.test(n.replace(/[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/g, ''));
 /**
- * Which of these paths the base commit's own .gitignore files ignore: those files alone, written into a fresh repo
- * of the runner's, asked with no global or system excludes and case as written. Null on anything it can't do.
+ * What asks which paths some .gitignore files ignore, or null where it can't: those files alone, written into a fresh
+ * folder of this runner's, no global or system excludes, case as written. `add` puts one in, `ask` gives the ignored
+ * among these paths (a folder's with a `/` at its end), or null; `clear` when done.
  */
+function ignoredHere(run, exclude = '') {
+  const at = mkdtempSync(join(scratchDir(), 'ignore-'));
+  const dir = join(at, '.git');
+  const clear = () => rmSync(at, { recursive: true, force: true });
+  if (gitAfter(dir, ['init', '-q', '--template='], { ignores: at }, run).status !== 0) {
+    clear();
+    return null;
+  }
+  mkdirSync(join(dir, 'info'), { recursive: true });
+  writeFileSync(join(dir, 'info', 'exclude'), exclude);
+  return {
+    clear,
+    // Only a plain path inside this folder: no empty, `.`, `..` or `.git` part, no backslash or NUL (the review on
+    // 89679f36e).
+    add: (f, bytes) => {
+      const to = resolve(at, f);
+      if (
+        /[\\\0]/.test(f) ||
+        f.split('/').some((x) => x === '' || x === '.' || x === '..' || dotGit(x)) ||
+        !to.startsWith(`${at}${sep}`)
+      )
+        return false;
+      mkdirSync(dirname(to), { recursive: true });
+      writeFileSync(to, bytes);
+      return true;
+    },
+    ask: (paths) => {
+      if (!paths.length) return new Set();
+      // `./` first: a name that starts with `:` would be read as more than a name.
+      const r = gitAfter(
+        dir,
+        ['-c', 'core.ignorecase=false', 'check-ignore', '--no-index', '-z', '--stdin'],
+        { ignores: at, input: paths.map((f) => `./${f}\0`).join('') },
+        run,
+      );
+      // 0: some are ignored; 1: none are.
+      if (r.status !== 0 && r.status !== 1) return null;
+      return new Set(
+        String(r.stdout)
+          .split('\0')
+          .filter(Boolean)
+          .map((f) => f.slice(2)),
+      );
+    },
+  };
+}
+/** Which of these paths the base commit's own .gitignore files ignore. Null on anything it can't do. */
 export function ignoredByBase(git, commit, paths, run) {
   const tree = git('ls-tree', '-r', '-z', '--full-tree', commit);
   if (tree.status !== 0) return null;
-  const at = mkdtempSync(join(scratchDir(), 'ignore-'));
-  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
-  delete env.GIT_DIR;
-  delete env.GIT_WORK_TREE;
+  const rules = ignoredHere(run);
+  if (!rules) return null;
   try {
-    if (run('git', [...NO_HOOKS, 'init', '-q', '--template=', at], { env, stdio: 'ignore' }).status !== 0)
-      return null;
     for (const m of String(tree.stdout)
       .split('\0')
       .map((l) => /^100(?:644|755) blob ([0-9a-f]{40,64})\t((?:.*\/)?\.gitignore)$/s.exec(l))
       .filter(Boolean)) {
-      // Only a plain path inside the scratch repo: no empty, `.`, `..` or `.git` part (in any case), no backslash or
-      // NUL, and resolved inside it; any other name holds the push (the review on 89679f36e).
-      const parts = m[2].split('/');
-      if (
-        /[\\\0]/.test(m[2]) ||
-        parts.some((x) => x === '' || x === '.' || x === '..' || x.toLowerCase() === '.git')
-      )
-        return null;
-      const to = resolve(at, m[2]);
-      if (!to.startsWith(`${at}${sep}`)) return null;
       const body = git('cat-file', 'blob', m[1]);
-      if (body.status !== 0) return null;
-      mkdirSync(dirname(to), { recursive: true });
-      writeFileSync(to, String(body.stdout));
+      if (body.status !== 0 || !rules.add(m[2], String(body.stdout))) return null;
     }
-    const r = run(
-      'git',
-      [
-        ...NO_HOOKS,
-        '-c',
-        'core.excludesFile=/dev/null',
-        '-c',
-        'core.ignorecase=false',
-        '-C',
-        at,
-        'check-ignore',
-        '--no-index',
-        '-z',
-        '--stdin',
-      ],
-      {
-        env,
-        input: `${paths.join('\0')}\0`,
-        encoding: 'utf8',
-        stdio: ['pipe', 'pipe', 'ignore'],
-        timeout: 120_000,
-        maxBuffer: 256 * 1024 * 1024,
-      },
-    );
-    // 0: some are ignored; 1: none are.
-    if (r.status !== 0 && r.status !== 1) return null;
-    return new Set(String(r.stdout).split('\0').filter(Boolean));
+    return rules.ask(paths);
   } finally {
-    rmSync(at, { recursive: true, force: true });
+    rules.clear();
   }
 }
 /** Commit-header cosmetics a real history may hold, warned, not held; everything else fsck calls an error holds it. */
@@ -5884,17 +5981,12 @@ export function pushRepo(remote, format, run = spawnSync) {
     if (!existsSync(dir)) {
       // Made whole under another name, then moved into place: a half-made copy is never used (the second read's L3).
       const fresh = `${dir}.new-${randomBytes(6).toString('hex')}`;
-      const made = run('git', ['init', '--bare', '-q', `--object-format=${format}`, fresh], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: 60_000,
-        env: {
-          ...process.env,
-          GIT_CONFIG_NOSYSTEM: '1',
-          GIT_CONFIG_GLOBAL: '/dev/null',
-          GIT_TEMPLATE_DIR: '',
-        },
-      });
+      const made = gitAfter(
+        fresh,
+        ['init', '--bare', '-q', `--object-format=${format}`],
+        { env: { GIT_TEMPLATE_DIR: '' }, timeout: 60_000 },
+        run,
+      );
       if (made.status !== 0) return null;
       // The same as every call here passes on its command line (fsck, NO_HOOKS): kept in its config too, for a person
       // who opens it.
@@ -5903,11 +5995,7 @@ export function pushRepo(remote, format, run = spawnSync) {
         ['fetch.fsckObjects', 'true'],
         ['core.hooksPath', '/dev/null'],
       ])
-        if (
-          run('git', ['config', '--file', join(fresh, 'config'), k, v], { stdio: 'ignore', timeout: 30_000 })
-            .status !== 0
-        )
-          return null;
+        if (gitAfter(fresh, ['config', '--local', k, v], { timeout: 30_000 }, run).status !== 0) return null;
       renameSync(fresh, dir);
     }
     const st = lstatSync(dir);
@@ -5933,14 +6021,12 @@ export function gitConfigSum(repoPath, run = spawnSync) {
   } catch {}
   // The repo's own config and what it includes: the run can't write the home folder's (denied), and a person changing
   // theirs during a run (their name, say) is theirs to do.
-  const r = run('git', ['config', '--local', '--list', '--show-origin', '--includes', '-z'], {
-    cwd: realOf(repoPath),
-    encoding: 'buffer',
-    stdio: ['ignore', 'pipe', 'ignore'],
-    timeout: 30_000,
-    maxBuffer: 16 * 1024 * 1024,
-    env: { ...process.env, GIT_DIR: git, GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' },
-  });
+  const r = gitAfter(
+    git,
+    ['config', '--local', '--list', '--show-origin', '--includes', '-z'],
+    { encoding: 'buffer', timeout: 30_000, maxBuffer: 16 * 1024 * 1024 },
+    run,
+  );
   // Unreadable: a sum nothing matches, so the push is held rather than taken on trust.
   if (r.status !== 0 || !r.stdout) return `unread-${randomBytes(8).toString('hex')}`;
   const out = Buffer.from(r.stdout);
@@ -5970,7 +6056,7 @@ export function gitConfigSum(repoPath, run = spawnSync) {
 /**
  * A run's branch, fetched into this runner's own repo for its product's remote, every object checked on the way in:
  * git against that repo (`git`), where it is (`own`), the branch's ref there (`key`) and the remote's address;
- * or { why }. For openPull's checks and push, and for a Mac Codex run's commit (commitCopy).
+ * or { why }. For openPull's checks and push, and for a Codex run's commit (commitRun).
  */
 function fetchRun(rec, remote, branch, run = spawnSync) {
   const p = rec.push;
@@ -5985,14 +6071,9 @@ function fetchRun(rec, remote, branch, run = spawnSync) {
   const gitIn =
     (gitDir, more = [], ms = 120_000) =>
     (...a) =>
-      run(
-        'git',
+      gitAfter(
+        gitDir,
         [
-          ...NO_HOOKS,
-          '-c',
-          'core.commitGraph=false',
-          '-c',
-          'core.useReplaceRefs=false',
           '-c',
           'protocol.allow=never',
           '-c',
@@ -6006,22 +6087,8 @@ function fetchRun(rec, remote, branch, run = spawnSync) {
           `credential.helper=!'${GH}' auth git-credential`,
           ...a,
         ],
-        {
-          cwd: gitDir,
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'pipe'],
-          timeout: ms,
-          maxBuffer: 256 * 1024 * 1024,
-          env: {
-            ...process.env,
-            GIT_TERMINAL_PROMPT: '0',
-            GIT_CONFIG_NOSYSTEM: '1',
-            GIT_CONFIG_GLOBAL: '/dev/null',
-            // The real objects, never a replace ref's stand-ins (the review's next High).
-            GIT_NO_REPLACE_OBJECTS: '1',
-            GIT_DIR: gitDir,
-          },
-        },
+        { timeout: ms },
+        run,
       );
   // The run's repo (its config, refs, HEAD, info/, packs, worktree files) is only read from, by the fetch below, and
   // only what comes through fsck is used: nothing of it is summed here any more.
@@ -6739,6 +6806,8 @@ async function reportCodex(now = Date.now()) {
     if (!told) continue;
     startedKeep(job, { told: true });
     tidyCodex(started()[job] ?? rec);
+    if (typeof rec.push?.began === 'string')
+      for (const f of [rec.push.began, madeNote(rec.push)]) rmSync(f, { force: true });
   }
 }
 /**
@@ -6790,7 +6859,8 @@ function codexSettingsBack(job, rec) {
 }
 /**
  * A told Codex run's worktree: gone once its work is committed on its branch (the branch stays) or it changed nothing
- * (the branch goes too); kept while it holds changes nobody committed, where its line says they are.
+ * (the branch goes too); kept while it holds anything else, where its line says it is: changes nobody committed, or
+ * work the person did there meanwhile, in the folder, staged or committed.
  */
 function tidyCodex(rec, run = spawnSync) {
   const p = rec?.push;
@@ -6801,130 +6871,479 @@ function tidyCodex(rec, run = spawnSync) {
   // What could point git elsewhere changed (codexGitSum, the repo's config): no git touches the run's folder at all, and
   // it stays where its line says.
   if (codexGitSum(rec.path, p.wt) !== p.files || gitConfigSum(rec.path) !== p.config) return;
-  const branch = `worktree-${basename(p.wt)}`;
-  if (rec.committed) {
-    run('git', [...NO_HOOKS, '-C', realOf(rec.path), 'worktree', 'remove', '--force', p.wt], {
-      stdio: 'ignore',
-    });
-    return;
+  let made = null;
+  if (rec.committed)
+    try {
+      made = JSON.parse(readFileSync(madeNote(p), 'utf8'));
+    } catch {
+      return;
+    }
+  // Against the folder as it was committed, or as the run began: an edit made since stays.
+  const since = changedSince(rec, p.wt, run, made?.files);
+  if (since.why || since.changed.length || since.gone.length) return;
+  if (!onlyAt(rec, made?.tip ?? p.commit, run)) return;
+  dropWorktree(rec.path, p.wt, made ? null : `worktree-${basename(p.wt)}`, run);
+}
+/**
+ * Whether git holds nothing of the person's for a run's folder: its branch checked out at `tip`, nothing staged, and no
+ * other commit in what git logged of either, since one made there and put back is found again only by that log, which
+ * goes with the folder and the branch. No log to read says no.
+ */
+function onlyAt(rec, tip, run) {
+  const p = rec.push;
+  const gitDir = gitDirOf(rec.path, p.wt);
+  const ref = `refs/heads/worktree-${basename(p.wt)}`;
+  const says = (...a) => {
+    const r = gitAfter(gitDir, a, {}, run);
+    return r.status === 0 ? String(r.stdout).trim() : null;
+  };
+  if (says('symbolic-ref', '-q', 'HEAD') !== ref || says('rev-parse', '--verify', '-q', ref) !== tip)
+    return false;
+  if (says('diff-index', '--cached', '--quiet', tip) === null) return false;
+  try {
+    return [join(realOf(rec.path), '.git', 'logs', ref), join(gitDir, 'logs', 'HEAD')].every((f) =>
+      readFileSync(f, 'utf8')
+        .split('\n')
+        .filter(Boolean)
+        .every((l) => [p.commit, tip].includes(l.split(' ')[1])),
+    );
+  } catch {
+    return false;
   }
-  const git = (...a) => worktreeGit(rec.path, p.wt, a, { maxBuffer: 256 * 1024 * 1024 }, run);
-  // Kept for a person, changed or not: only git could say, and it isn't run there.
-  if (holdsSubmodule(git) || mayFilter(git)) return;
-  const st = git('status', '--porcelain', '--untracked-files=all');
-  if (st.status === 0 && !String(st.stdout).trim()) dropWorktree(rec.path, p.wt, branch, run);
 }
 
+/** A file's bytes, `max` at most: opened as a plain file, never a link followed or a pipe waited on. */
+const plainBytes = (f, max) => {
+  const fd = openSync(f, fsc.O_RDONLY | fsc.O_NONBLOCK | fsc.O_NOFOLLOW);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) throw Error('not a file');
+    if (!(st.size <= max)) throw new Held(TOO_MUCH);
+    return readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+};
+/** Why a run is held, thrown by readFolder: one of commitRun's reasons. */
+class Held extends Error {}
+const TOO_MUCH = 'too much';
+const NOT_UTF8 = 'a name that isn’t UTF-8';
 /**
- * Commits a Codex run's changes on its own branch, outside its sandbox, with this computer's own git and the person's
- * own identity (Codex can't: its sandbox keeps .git read-only). Against the main repo's record of that worktree, never
- * the worktree's own gitfile; no hooks, no system config; only while what could redirect this commit is as it was at the
- * start (codexGitSum, the repo's config); only files inside the run's folder (no link out, no file linked to another, no
- * repository of its own); only on the run's own branch, never its base. Where it committed already (a look that stopped
- * before telling Rhesa), that commit is the one. Returns { branch } or { why }: each why says the work wasn't committed.
+ * The files and links in a folder, read here and never by git (R-638): name → { at (where it is), mode, id (git's id of
+ * its bytes as they are), links }. No link is followed. A Mac's names are given in one spelling (NFC), as git does.
+ * `rules` leaves out what isn't `kept` and is ignored, by the folder's own .gitignore files (ignoredHere). It throws a
+ * reason, or an error, for anything it can't say: a repository inside (no git looks in one), a name that isn't UTF-8
+ * (git and this file would call it by two names), more than readMax. `was`: what was there before; what
+ * differs from it is counted against readMax by its size, before a byte of it is read.
+ */
+function readFolder(root, algo, rules = null, kept = { file: () => true, folder: () => true }, was = null) {
+  const out = new Map();
+  const max = readMax();
+  const until = Date.now() + max.ms;
+  const sum = { changed: 0, all: 0, ignores: 0 };
+  const count = (size) => {
+    sum.all += size;
+    if (++sum.changed > max.changed || size > max.file || sum.all > max.all) throw new Held(TOO_MUCH);
+  };
+  let seen = 0;
+  let level = [{ at: '', p: '' }];
+  while (level.length) {
+    const found = [];
+    for (const dir of level)
+      for (const e of entriesOf(join(root, dir.at), 'buffer')) {
+        if (++seen > max.entries || Date.now() > until) throw new Held(TOO_MUCH);
+        const name = e.name.toString('utf8');
+        if (!Buffer.from(name).equals(e.name)) throw Error(NOT_UTF8);
+        // The folder's own `.git`, and a wall try's file a crash left there (65), are nobody's work.
+        if (!dir.at && (name === '.git' || name.startsWith(WALL_TRY))) continue;
+        if (dotGit(name)) throw new Held('nested repo');
+        const spelt = process.platform === 'darwin' ? name.normalize('NFC') : name;
+        const it = { at: dir.at ? `${dir.at}/${name}` : name, p: dir.p ? `${dir.p}/${spelt}` : spelt };
+        if (name === '.gitignore' && e.isFile() && rules) {
+          const bytes = plainBytes(join(root, it.at), max.ignores - sum.ignores);
+          sum.ignores += bytes.length;
+          if (!rules.add(it.p, bytes)) throw Error('a .gitignore out of place');
+        }
+        // A socket or a pipe is no file git keeps.
+        if (e.isDirectory() || e.isFile() || e.isSymbolicLink())
+          found.push({ ...it, dir: e.isDirectory(), link: e.isSymbolicLink() });
+      }
+    const loose = found.filter((f) => !(f.dir ? kept.folder(f.p) : kept.file(f.p)));
+    const ignored = rules ? rules.ask(loose.map((f) => (f.dir ? `${f.p}/` : f.p))) : new Set();
+    if (!ignored) throw Error('no answer');
+    const gone = new Set(loose.filter((f) => ignored.has(f.dir ? `${f.p}/` : f.p)));
+    level = [];
+    for (const f of found) {
+      if (gone.has(f)) continue;
+      if (f.dir) {
+        level.push(f);
+        continue;
+      }
+      const at = join(root, f.at);
+      const st = lstatSync(at);
+      const old = was?.get(f.p);
+      const sized = !was || old?.size === st.size;
+      if (!sized) count(st.size);
+      const it = {
+        at: f.at,
+        mode: f.link ? '120000' : st.mode & 0o100 ? '100755' : '100644',
+        id: blobOf(at, f.link, algo, st.size, until),
+        size: st.size,
+        links: st.nlink,
+      };
+      if (old && sized && (old.id !== it.id || old.mode !== it.mode)) count(st.size);
+      out.set(f.p, it);
+    }
+  }
+  return out;
+}
+/** What readFolder read, to keep in a file. */
+const noteOf = (files) => [...files].map(([f, v]) => [f, v.mode, v.id, v.size]);
+/** Where the folder a commit was made from is noted, with that commit (commitRun), beside the start's note. */
+const madeNote = (p) => `${p.began}.made`;
+/**
+ * What a run changed in its folder, or in the copy of it (`root`), since the checkout: { changed, gone, base } or { why }.
+ * Each file against what this runner read there just before the run (`began`), by its bytes and mode, so nothing rests on
+ * a size, a time or an index; what the run's own .gitignore files, and the repo's info/exclude, leave out is left out.
+ * `base`: the start commit's files by name. `now`: the folder's, as a note of it (noteOf). `began`: another note to
+ * read it against. No git opens the folder.
+ */
+function changedSince(rec, root, run = spawnSync, began = null) {
+  const p = rec.push;
+  const failed = { why: 'commit failed' };
+  const tree = gitAfter(gitDirOf(rec.path, p.wt), ['ls-tree', '-r', '-z', '--full-tree', p.commit], {}, run);
+  const unopened = holdsGitlink(tree);
+  if (unopened) return { why: HELD_UNOPENED[unopened] };
+  const spelt = (f) => (process.platform === 'darwin' ? f.normalize('NFC') : f);
+  const base = new Map(
+    String(tree.stdout)
+      .split('\0')
+      .map((l) => /^(\d{6}) blob ([0-9a-f]{40,64})\t(.+)$/s.exec(l))
+      .filter(Boolean)
+      .map((m) => [spelt(m[3]), { path: m[3], mode: m[1], id: m[2] }]),
+  );
+  const folders = new Set();
+  for (const f of base.keys())
+    for (let i = f.indexOf('/'); i > 0; i = f.indexOf('/', i + 1)) folders.add(f.slice(0, i));
+  let rules = null;
+  try {
+    const before = new Map(
+      (began ?? JSON.parse(readFileSync(String(p.began), 'utf8'))).map(([f, mode, id, size]) => [
+        f,
+        { mode, id, size },
+      ]),
+    );
+    const exclude = join(realOf(rec.path), '.git', 'info', 'exclude');
+    rules = ignoredHere(run, existsSync(exclude) ? readFileSync(exclude) : '');
+    if (!rules) return failed;
+    const kept = {
+      file: (f) => base.has(f),
+      // One in place of a file the base holds too, whatever ignores it.
+      folder: (f) => folders.has(f) || base.has(f),
+    };
+    const now = readFolder(root, p.commit.length === 64 ? 'sha256' : 'sha1', rules, kept, before);
+    const changed = [];
+    for (const [f, v] of now) {
+      const was = before.get(f);
+      if (was?.mode === v.mode && was.id === v.id) continue;
+      const kept = base.get(f);
+      // A disk that keeps no mode, or no links, changed nothing by it: what the base says stands.
+      const mode = kept && was?.mode === v.mode ? kept.mode : v.mode;
+      if ((mode === '120000') !== (v.mode === '120000')) return failed;
+      changed.push({ ...v, path: kept?.path ?? f, mode, was: kept });
+    }
+    const gone = [...base].filter(([f]) => before.has(f) && !now.has(f)).map(([, v]) => v.path);
+    return { changed, gone, base, now: noteOf(now) };
+  } catch (err) {
+    if (!(err instanceof Held)) log({ event: 'a run’s folder couldn’t be read' });
+    return err instanceof Held ? { why: err.message, base } : failed;
+  } finally {
+    rules?.clear();
+  }
+}
+/** The attributes that change what git stores of a file. */
+const STORES = ['filter', 'working-tree-encoding', 'text', 'crlf', 'eol', 'ident'];
+/** These paths' attributes by one git's rules and one tree's .gitattributes: path → { attribute: value }, or null. */
+function attributesOf(gitDir, source, paths, { env, ...o }, run) {
+  const r = gitAfter(
+    gitDir,
+    [`--attr-source=${source}`, 'check-attr', '-z', '--stdin', ...STORES],
+    { ...o, input: `${paths.join('\0')}\0`, env: { ...env, LC_ALL: 'C' } },
+    run,
+  );
+  // Whatever git warns of (a file it can't read, say) is no answer.
+  if (r.status !== 0 || r.stderr) return null;
+  const said = String(r.stdout).split('\0');
+  if (said.length !== paths.length * STORES.length * 3 + 1) return null;
+  const out = new Map(paths.map((f) => [f, {}]));
+  for (let i = 0; i + 2 < said.length; i += 3) {
+    const of = out.get(said[i]);
+    if (!of) return null;
+    of[said[i + 1]] = said[i + 2];
+  }
+  return out;
+}
+/** What git does with a file's line endings as it stores it (its convert.c): `set`, `auto` or nothing. */
+const endings = (a, autocrlf) => {
+  for (const v of [a.text, a.crlf]) {
+    if (v === 'unset') return null;
+    if (v === 'set' || v === 'input') return 'set';
+    if (v === 'auto') return 'auto';
+  }
+  return a.eol === 'lf' || a.eol === 'crlf' ? 'set' : autocrlf ? 'auto' : null;
+};
+/** Text with CRLF in it, as git's `auto` judges it. */
+const crlfText = (b) => b.includes('\r\n') && !b.includes(0) && !/\r(?!\n)/.test(b.toString('latin1'));
+const HELD_FILTER = 'git filter';
+/** A run held for a filter, by its name where that is a plain one. */
+const heldFilter = (v) => ({
+  why: /^[a-z][a-z-]{0,28}$/.test(v) ? `${HELD_FILTER} ${v}` : HELD_FILTER,
+});
+
+/**
+ * Commits a Codex run's changes on its own branch, outside its sandbox (Codex can't: its .git is read-only), the same
+ * way on every system (R-638). Git never opens a file the run left: this runner reads the folder (on a Mac the copy of
+ * it, cloneRun, since a process of the run's may go on there), and git, in this runner's own repo with none of the
+ * person's config, is handed each changed file's bytes on stdin and makes the tree from names and ids. That tree must
+ * hold exactly those files, or nothing is committed.
+ *
+ * What is stored follows the base commit's own .gitattributes, never the run's (--attr-source: git 2.41 on). Of the
+ * person's setup git is asked for plain values only: their name and email, core.autocrlf, and what their attribute files
+ * say of each name. A filter on any file here, before the run or after it, holds the run and is named, since none is
+ * run: such a file is plain in the folder, and what it says can be in any file the run wrote. All but Git LFS, whose
+ * files are large, not secret: only one the run touched, or whose filter it changed. So does a changed file their git
+ * would store otherwise: an encoding, line endings, `ident`.
+ *
+ * Only while what could redirect it is as it was at the start (codexGitSum, the repo's config), only files inside the
+ * folder (no link out, no file linked to another, no repository in it), only on the run's own branch, never its base,
+ * and never over what a person committed or staged there. Where it committed already (a look that stopped before telling
+ * Rhesa), that commit is the one, known by this runner's own note of it. Returns { branch } or { why }.
  */
 export function commitRun(rec, title, run = spawnSync, copy = null) {
   const p = rec?.push;
   if (!p || typeof p.wt !== 'string' || typeof rec.path !== 'string') return { why: 'no record' };
   // The product's connected repo, as the signed job named it and this computer's list allows (refusal), and no other.
   if (rec.repo !== p.remote) return { why: 'not its repo' };
-  const name = basename(p.wt);
-  const branch = `worktree-${name}`;
+  const remote = /^github\.com\/([A-Za-z0-9_.-]{1,100})\/([A-Za-z0-9_.-]{1,100})$/.exec(String(p.remote));
+  if (!remote || !/^[0-9a-f]{40,64}$/.test(String(p.commit))) return { why: 'no record' };
+  const branch = `worktree-${basename(p.wt)}`;
   if (branch === p.base) return { why: 'not its branch' };
-  // The person's own name and email as git is set up here (the repo's config, else their global one), read before and
-  // given to the commit, never one git guesses from the computer's name; the commit itself reads no global config, so
-  // no filter there (git-lfs) runs on what the run left (second pass). This is the one post-run call that needs them.
-  const ask = (k) => {
-    const r = run('git', ['config', '--get', k], {
-      cwd: homedir(),
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      env: { ...process.env, GIT_DIR: join(realOf(rec.path), '.git'), GIT_CONFIG_NOSYSTEM: '1' },
-    });
-    // A plain value only, one line, never one that starts like a flag: anything else is no identity, and git refuses to
-    // commit (user.useConfigOnly), so the run's line says so.
+  if (codexGitSum(rec.path, p.wt) !== p.files || gitConfigSum(rec.path) !== p.config)
+    return { why: 'git moved' };
+  const failed = { why: 'commit failed' };
+  const gitDir = gitDirOf(rec.path, p.wt);
+  const theirs = (...a) => gitAfter(gitDir, a, {}, run);
+  const head = theirs('symbolic-ref', '-q', 'HEAD');
+  if (head.status !== 0 || String(head.stdout).trim() !== `refs/heads/${branch}`)
+    return { why: 'not its branch' };
+  const oid = (r) => {
+    const v = r.status === 0 ? String(r.stdout).trim() : '';
+    return /^[0-9a-f]{40,64}$/.test(v) ? v : '';
+  };
+  const at = () => oid(theirs('rev-parse', '--verify', '-q', `refs/heads/${branch}^{commit}`));
+  // The folder's index against where the run began: 0 as it was, 1 something staged. No file is opened for it.
+  const staged = () => theirs('diff-index', '--cached', '--quiet', p.commit).status;
+  // The folder's index moved with its branch, so it reads as committed. What someone staged since stays staged; where
+  // that's a file the run changed too, git refuses and touches nothing.
+  const settle = (from, to) => theirs('read-tree', '-m', '-i', from, to).status === 0;
+  const note = `refs/rhesa-made/${branch}`;
+  const was = at();
+  if (was !== p.commit) {
+    // Committed already (a look cut short after it), if that commit is the one this runner noted; else someone's own.
+    const own = was && pushRepo(p.remote, p.commit.length === 64 ? 'sha256' : 'sha1', run);
+    if (!own || oid(gitAfter(own, ['rev-parse', '--verify', '-q', note], {}, run)) !== was)
+      return { why: 'not its branch' };
+    settle(p.commit, was);
+    return { branch };
+  }
+  const begun = staged();
+  if (begun !== 0) return begun === 1 ? { why: 'staged' } : failed;
+  const tree = copy ?? p.wt;
+  // The person's setup, as plain values.
+  const person = { person: true };
+  const setting = (...k) => gitAfter(gitDir, ['config', '--get', ...k], person, run);
+  const held = { why: HELD_FILTER };
+  // Their rules for these paths at the start commit, or null. An attribute file read from the folder git stands in, or
+  // from the run's, is no answer of theirs.
+  const theirRules = (paths) => {
+    const file = setting('--type=path', 'core.attributesFile');
+    const from = String(file.stdout).replace(/\n$/, '');
+    if (file.status !== 1 && (file.status !== 0 || !isAbsolute(from) || inside(from, p.wt))) return null;
+    return attributesOf(gitDir, p.commit, paths, person, run);
+  };
+  const filterOf = (v) => (v === 'unspecified' || v === 'unset' ? '' : v);
+  const since = changedSince(rec, tree, run);
+  if (since.why === TOO_MUCH) {
+    // A filter here is said first: its line warns of plain text, which this one doesn't.
+    const rules = theirRules([...since.base.values()].map((v) => v.path));
+    if (!rules) return held;
+    for (const a of rules.values()) {
+      const v = filterOf(a.filter);
+      if (v && v !== 'lfs') return heldFilter(v);
+    }
+  }
+  if (since.why) return { why: since.why };
+  const { changed, gone, base } = since;
+  if (!changed.length && !gone.length) return { why: 'nothing changed' };
+  for (const f of changed) {
+    // A file linked to another (a hard link): its bytes may be a file's anywhere on this disk.
+    if (f.mode !== '120000' && f.links > 1) return { why: 'outside the folder' };
+    if (f.mode !== '120000') continue;
+    const to = readlinkSync(join(tree, f.at));
+    if (leadsOut(f.at, to) || !inside(resolve(dirname(join(tree, f.at)), to), tree))
+      return { why: 'outside the folder' };
+  }
+  // One that starts like a flag, or holds a newline, is none.
+  const who = (k) => {
+    const r = setting(k);
     const v = r.status === 0 ? String(r.stdout).replace(/\n$/, '') : '';
     return /^[^-\s][^\0\r\n]{0,199}$/.test(v) ? v : '';
   };
-  const userName = ask('user.name');
-  const userEmail = ask('user.email');
-  const who = [
-    ...(userName ? ['-c', `user.name=${userName}`] : []),
-    ...(userEmail ? ['-c', `user.email=${userEmail}`] : []),
-  ];
-  // What is read of its files: the folder itself on Linux, where nothing of the run is left; on a Mac the copy alone.
-  const tree = copy ?? p.wt;
-  const git = (...a) =>
-    run('git', [...NO_HOOKS, '-c', 'core.commitGraph=false', '-c', 'user.useConfigOnly=true', ...who, ...a], {
-      cwd: tree,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 120_000,
-      maxBuffer: 256 * 1024 * 1024,
-      env: {
-        ...process.env,
-        GIT_TERMINAL_PROMPT: '0',
-        GIT_CONFIG_NOSYSTEM: '1',
-        GIT_NO_REPLACE_OBJECTS: '1',
-        GIT_DIR: join(realOf(rec.path), '.git', 'worktrees', name),
-        GIT_WORK_TREE: tree,
-        GIT_CONFIG_GLOBAL: '/dev/null',
-      },
-    });
-  if (codexGitSum(rec.path, p.wt) !== p.files || gitConfigSum(rec.path) !== p.config)
-    return { why: 'git moved' };
-  // A wall try's own file a crash left there is never committed (65).
+  const [name, email] = [who('user.name'), who('user.email')];
+  if (!name || !email) return { why: 'git identity' };
+  const crlf = setting('core.autocrlf');
+  if (crlf.status !== 0 && crlf.status !== 1) return held;
+  // Set with no value it is on, as git reads it.
+  const autocrlf = crlf.status === 0 && !/^(?:false|no|off|0)$/i.test(String(crlf.stdout).trim());
+
+  const mine = fetchRun(rec, remote, branch, run);
+  if (mine.why) return mine.why === 'record' ? { why: 'no record' } : failed;
+  const box = mkdtempSync(join(scratchDir(), 'made-'));
+  const own = (a, o = {}) =>
+    gitAfter(mine.own, a, { ...o, env: { GIT_INDEX_FILE: join(box, 'index'), ...o.env } }, run);
   try {
-    for (const n of readdirSync(tree)) if (n.startsWith(WALL_TRY)) rmSync(join(tree, n), { force: true });
-  } catch {}
-  const head = git('symbolic-ref', '-q', 'HEAD');
-  if (head.status !== 0 || String(head.stdout).trim() !== `refs/heads/${branch}`)
-    return { why: 'not its branch' };
-  const unopened = holdsSubmodule(git);
-  if (unopened) return { why: HELD_UNOPENED[unopened] };
-  const words = `${String(title)
-    .replace(/[^\P{Cc}]/gu, ' ')
-    .slice(
-      0,
-      200,
-    )}\n\nWritten by Codex in a run Rhesa started on this computer; committed by Rhesa’s runner.`;
-  if (copy) return commitCopy(rec, { branch, copy, git, words, name: userName, email: userEmail }, run);
-  if (mayFilter(git)) return { why: 'git filter' };
-  const st = git('status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames');
-  // A name that isn't UTF-8 reads as another here, so none of the checks below would look at that file.
-  if (st.status !== 0 || String(st.stdout).includes('\uFFFD')) return { why: 'commit failed' };
-  const paths = String(st.stdout)
-    .split('\0')
-    .filter(Boolean)
-    .map((l) => l.slice(3));
-  if (!paths.length) {
-    const tip = git('rev-parse', '--verify', '-q', `refs/heads/${branch}^{commit}`);
-    const at = tip.status === 0 ? String(tip.stdout).trim() : '';
-    return /^[0-9a-f]{40,64}$/.test(at) && at !== p.commit ? { branch } : { why: 'nothing changed' };
+    // Every file here: those it began with, and the run's. By this runner's rules, and by the person's.
+    const touched = new Set([...changed.map((f) => f.path), ...gone]);
+    const all = [...new Set([...[...base.values()].map((v) => v.path), ...touched])];
+    const ours = attributesOf(mine.own, p.commit, all, {}, run);
+    const before = theirRules(all);
+    if (!ours) return failed;
+    if (!before) return held;
+    for (const rules of [ours, before])
+      for (const [f, a] of rules) {
+        const v = filterOf(a.filter);
+        if (v && (v !== 'lfs' || touched.has(f))) return v === 'lfs' ? held : heldFilter(v);
+      }
+    const lines = gone.map((f) => `0 ${'0'.repeat(p.commit.length)}\t${f}\0`);
+    const want = gone.map((f) => `000000 ${'0'.repeat(p.commit.length)} ${f}`);
+    // A git for each file: about 17 ms each on a Mac.
+    const { ms, file: most } = readMax();
+    const until = Date.now() + 3 * ms;
+    for (const f of changed) {
+      if (Date.now() > until) return { why: TOO_MUCH };
+      const link = f.mode === '120000';
+      const from = join(tree, f.at);
+      const bytes = link ? readlinkSync(from, { encoding: 'buffer' }) : plainBytes(from, most);
+      // As it was when it was read and judged, or nothing goes.
+      if (idOf(bytes, p.commit.length === 64 ? 'sha256' : 'sha1') !== f.id) return failed;
+      let raw = link;
+      if (!link) {
+        const [a, b] = [ours.get(f.path), before.get(f.path)];
+        // Whether `auto` leaves its CRLF alone: git does where the base holds the file with CRLF already.
+        const auto = crlfText(bytes);
+        const old = auto && f.was ? own(['cat-file', 'blob', f.was.id], { encoding: 'buffer' }) : null;
+        if (old && old.status !== 0) return failed;
+        const stays = !!old && crlfText(old.stdout);
+        const turns = (e) => (e === 'set' ? bytes.includes('\r\n') : e === 'auto' && auto && !stays);
+        if (
+          a['working-tree-encoding'] !== b['working-tree-encoding'] ||
+          turns(endings(a, false)) !== turns(endings(b, autocrlf)) ||
+          (a.ident !== b.ident && bytes.includes('$Id'))
+        )
+          return held;
+        // hash-object alone doesn't look at the base for that. A known limit: `ident` isn't folded in such a file.
+        raw = stays && endings(a, false) === 'auto';
+      }
+      const id = oid(
+        own(
+          raw
+            ? ['hash-object', '-w', '--stdin', '--no-filters']
+            : [`--attr-source=${p.commit}`, 'hash-object', '-w', '--stdin', '--path', f.path],
+          { input: bytes },
+        ),
+      );
+      if (!id) return failed;
+      if (f.was?.id === id && f.was.mode === f.mode) continue;
+      lines.push(`${f.mode} ${id}\t${f.path}\0`);
+      want.push(`${f.mode} ${id} ${f.path}`);
+    }
+    if (!lines.length) return { why: 'nothing changed' };
+    if (own(['read-tree', p.commit]).status !== 0) return failed;
+    if (own(['update-index', '-z', '--index-info'], { input: lines.join('') }).status !== 0) return failed;
+    const made = oid(own(['write-tree']));
+    if (!made) return failed;
+    // Git leaves out a name it won't keep (one some disk reads as .git) and says nothing: the tree says what is in it.
+    const diff = own(['diff-tree', '-r', '-z', '--raw', '--no-renames', p.commit, made]);
+    const got = String(diff.stdout).split('\0');
+    const has = [];
+    for (let i = 0; i + 1 < got.length; i += 2) {
+      const m = /^:\d{6} (\d{6}) [0-9a-f]+ ([0-9a-f]+) [A-Z]$/.exec(got[i]);
+      has.push(m ? `${m[1]} ${m[2]} ${got[i + 1]}` : '');
+    }
+    if (diff.status !== 0 || has.sort().join('\0') !== want.sort().join('\0')) return failed;
+    // The person's rules again with the attributes the run leaves: a filter it names, or took away, would have their
+    // next commit there store a file otherwise.
+    const after = attributesOf(
+      gitDir,
+      made,
+      all,
+      { ...person, env: { GIT_ALTERNATE_OBJECT_DIRECTORIES: join(mine.own, 'objects') } },
+      run,
+    );
+    if (!after) return held;
+    for (const [f, a] of after) {
+      const b = before.get(f);
+      const [v, w] = [filterOf(a.filter), filterOf(b.filter)];
+      // Never named: a filter here is one the run wrote, and its name could read as Rhesa's advice.
+      if ((v && v !== 'lfs') || v !== w) return held;
+      if (touched.has(f) && a['working-tree-encoding'] !== b['working-tree-encoding']) return held;
+    }
+    const words = `${String(title)
+      .replace(/[^\P{Cc}]/gu, ' ')
+      .slice(
+        0,
+        200,
+      )}\n\nWritten by Codex in a run Rhesa started on this computer; committed by Rhesa’s runner.`;
+    const tip = oid(
+      own(['commit-tree', made, '-p', p.commit], {
+        input: words,
+        env: {
+          GIT_AUTHOR_NAME: name,
+          GIT_AUTHOR_EMAIL: email,
+          GIT_COMMITTER_NAME: name,
+          GIT_COMMITTER_EMAIL: email,
+        },
+      }),
+    );
+    // The folder as this commit holds it: tidyCodex takes it away only while it still reads so.
+    if (tip) writeFileSync(madeNote(p), JSON.stringify({ tip, files: since.now }), { mode: 0o600 });
+    // Noted in this runner's own repo first, so a look cut short finds its own commit and takes nobody else's for it.
+    if (!tip || own(['update-ref', note, tip]).status !== 0) return failed;
+    // Into the person's repo by its .git alone: the commit's objects, the index, then the branch, only while it is
+    // still where the run began. The index first: a branch moved past an index left behind would have the person's next
+    // commit there delete the run's files.
+    if (
+      theirs(
+        ...['-c', 'gc.auto=0', '-c', 'maintenance.auto=false', 'fetch', '--quiet', '--no-tags'],
+        ...['--no-write-fetch-head', '--no-recurse-submodules', mine.own, note],
+      ).status !== 0
+    )
+      return failed;
+    // Committed to by the person meanwhile: the index is theirs, and what the run wrote never waits staged in it.
+    if (at() !== p.commit) return failed;
+    if (!settle(p.commit, tip)) return staged() === 1 ? { why: 'staged' } : failed;
+    theirs('update-ref', `refs/heads/${branch}`, tip, p.commit);
+    // Where the branch is now says whether it's committed.
+    const now = at();
+    if (now === tip) return { branch };
+    // Still where the run began: the index too. Moved by the person meanwhile: theirs, both.
+    if (now === p.commit) settle(tip, p.commit);
+    return failed;
+  } catch {
+    return failed;
+  } finally {
+    rmSync(box, { recursive: true, force: true });
   }
-  for (const f of paths) {
-    // A repository Codex made inside its folder: `add` would make it a gitlink, its own files never committed.
-    if (f.endsWith('/')) return { why: 'nested repo' };
-    const at = join(p.wt, f);
-    if (isAbsolute(f) || f.split('/').includes('..') || !inside(at, p.wt))
-      return { why: 'outside the folder' };
-    try {
-      const l = lstatSync(at);
-      if (l.isSymbolicLink() && !inside(resolve(dirname(at), readlinkSync(at)), p.wt))
-        return { why: 'outside the folder' };
-      // A file linked to another (a hard link): its bytes may be a file's anywhere on this disk.
-      if (l.isFile() && l.nlink > 1) return { why: 'outside the folder' };
-    } catch {}
-  }
-  if (git('add', '-A').status !== 0) return { why: 'commit failed' };
-  const c = git('commit', '--no-verify', '-q', '-m', words);
-  if (c.status !== 0)
-    return {
-      why: /tell me who you are|user\.(?:email|name)/i.test(String(c.stderr))
-        ? 'git identity'
-        : 'commit failed',
-    };
-  return { branch };
 }
 
 /** What a clone may take before its run is held: it can't be stopped (cloneRun). */
@@ -7107,184 +7526,6 @@ const leadsOut = (f, to) => {
     })
   );
 };
-/**
- * Whether the person's own git would store any of these files otherwise than the copy's does, which reads none of their
- * settings: a filter they set only on this computer (git-crypt, often), and the copy would push in plain text what
- * their git encrypts. Asked of git itself with their config and attribute files (the repo's info/attributes,
- * core.attributesFile or its default, the system's) and the base commit's attributes; no file of the run's names one.
- * First the attributes: a filter named by either is held, so no program is ever run, and so is an encoding only one of
- * them has. Anything git warns of (a file it can't read) is held. Then each file's id by both: line endings, `ident`
- * and the like count only where they change what is stored.
- */
-function filteredHere(git, gitDir, paths, files, wt) {
-  const own = {
-    GIT_DIR: gitDir,
-    GIT_CONFIG_NOSYSTEM: '0',
-    GIT_ATTR_NOSYSTEM: '0',
-    GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,
-    LC_ALL: 'C',
-  };
-  // One read from the folder git stands in would be the run's.
-  const file = git(['config', '--type=path', '--get', 'core.attributesFile'], undefined, own);
-  const at = String(file.stdout).replace(/\n$/, '');
-  if (file.status !== 1 && (file.status !== 0 || !isAbsolute(at) || inside(at, wt))) return true;
-  const both = (a, input) => [{}, own].map((env) => git(a, input, env));
-  const attrs = both(
-    ['check-attr', '-z', '--stdin', 'filter', 'working-tree-encoding'],
-    `${paths.join('\0')}\0`,
-  );
-  if (attrs.some((r) => r.status !== 0 || r.stderr)) return true;
-  // path, attribute, its value, and so on.
-  const [here, theirs] = attrs.map((r) => String(r.stdout).split('\0'));
-  for (const said of [here, theirs])
-    for (let i = 0; i + 2 < said.length; i += 3)
-      if (said[i + 1] === 'filter' && said[i + 2] !== 'unspecified' && said[i + 2] !== 'unset') return true;
-  if (here.join('\0') !== theirs.join('\0')) return true;
-  if (!files.length) return false;
-  const quoted = files.map((f) => `"${f.replace(/[\\"]/g, '\\$&').replace(/\n/g, '\\n')}"\n`);
-  const ids = both(['hash-object', '--stdin-paths'], quoted.join(''));
-  return ids.some((r) => r.status !== 0) || String(ids[0].stdout) !== String(ids[1].stdout);
-}
-/**
- * commitRun's commit on a Mac, from the run's copy (cloneRun), after its checks: made in this runner's own repo with an
- * index of its own, so neither the person's repo config nor anything of the run's names a program to git, then put on
- * the run's branch. Line endings and the like as the base commit's own attributes say (--attr-source: a git before 2.41
- * refuses it, and the run is held), never the run's; a file the base, or the person's own git (filteredHere), keeps
- * through a filter is held, since no filter is run. The run's .gitignore counts as it does on Linux: it only picks
- * among the run's own files. What a person staged in the run's folder is never replaced (the wall keeps the run from
- * its index): the run is held.
- */
-function commitCopy(rec, { branch, copy, git: theirs, words, name, email }, run) {
-  const p = rec.push;
-  const remote = /^github\.com\/([A-Za-z0-9_.-]{1,100})\/([A-Za-z0-9_.-]{1,100})$/.exec(String(p.remote));
-  if (!remote || !/^[0-9a-f]{40,64}$/.test(String(p.commit))) return { why: 'no record' };
-  const failed = { why: 'commit failed' };
-  const at = () => {
-    const r = theirs('rev-parse', '--verify', '-q', `refs/heads/${branch}^{commit}`);
-    return r.status === 0 ? String(r.stdout).trim() : '';
-  };
-  // The folder's index against where the run began: 0 as it was, 1 something staged. No file is opened for it.
-  const staged = () => theirs('diff-index', '--cached', '--quiet', p.commit).status;
-  // The folder's index moved with its branch, so it reads as committed. What someone staged since stays staged; where
-  // that's a file the run changed too, git refuses and touches nothing.
-  const settle = (from, to) => theirs('read-tree', '-m', '-i', from, to).status === 0;
-  const was = at();
-  if (!/^[0-9a-f]{40,64}$/.test(was)) return { why: 'not its branch' };
-  // Committed already (a look cut short after it): that commit is the one.
-  if (was !== p.commit) {
-    settle(p.commit, was);
-    return { branch };
-  }
-  const begun = staged();
-  if (begun !== 0) return begun === 1 ? { why: 'staged' } : failed;
-  // Files git leaves out of the folder (a sparse checkout) would read as deleted in an index of our own.
-  const flags = theirs('ls-files', '-t', '-z');
-  if (flags.status !== 0) return failed;
-  if (
-    String(flags.stdout)
-      .split('\0')
-      .some((l) => l.startsWith('S '))
-  )
-    return { why: 'sparse checkout' };
-  if (!name || !email) return { why: 'git identity' };
-  const mine = fetchRun(rec, remote, branch, run);
-  if (mine.why) return mine.why === 'record' ? { why: 'no record' } : failed;
-  const git = (a, input, env = {}) =>
-    run(
-      'git',
-      [
-        ...NO_HOOKS,
-        '-c',
-        'core.commitGraph=false',
-        // The own repo is bare.
-        '-c',
-        'core.bare=false',
-        // A name some disks read as .git is refused by `add`, on any system.
-        '-c',
-        'core.protectHFS=true',
-        '-c',
-        `core.excludesFile=${join(realOf(rec.path), '.git', 'info', 'exclude')}`,
-        `--attr-source=${p.commit}`,
-        ...a,
-      ],
-      {
-        cwd: copy,
-        encoding: 'utf8',
-        ...(input === undefined ? {} : { input }),
-        stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
-        timeout: 120_000,
-        maxBuffer: 256 * 1024 * 1024,
-        env: {
-          ...process.env,
-          GIT_TERMINAL_PROMPT: '0',
-          GIT_CONFIG_NOSYSTEM: '1',
-          GIT_CONFIG_GLOBAL: '/dev/null',
-          GIT_NO_REPLACE_OBJECTS: '1',
-          GIT_DIR: mine.own,
-          GIT_WORK_TREE: copy,
-          GIT_INDEX_FILE: join(dirname(copy), 'index'),
-          GIT_AUTHOR_NAME: name,
-          GIT_AUTHOR_EMAIL: email,
-          GIT_COMMITTER_NAME: name,
-          GIT_COMMITTER_EMAIL: email,
-          ...env,
-        },
-      },
-    );
-  const names = (r) => String(r.stdout).split('\0').filter(Boolean);
-  if (git(['read-tree', p.commit]).status !== 0) return failed;
-  // Our own index says it, whatever a person took out of the folder's (commitRun's look).
-  const unopened = holdsSubmodule((...a) => git(a));
-  if (unopened) return { why: HELD_UNOPENED[unopened] };
-  // A repository of its own, told by the `/` git ends it with, before `add` looks in it.
-  const loose = git(['ls-files', '--others', '--exclude-standard', '-z']);
-  if (loose.status !== 0) return failed;
-  if (names(loose).some((f) => f.endsWith('/'))) return { why: 'nested repo' };
-  if (git(['add', '-A']).status !== 0) return failed;
-  const diff = git(['diff-index', '--cached', '--name-only', '--no-renames', '-z', p.commit]);
-  if (diff.status !== 0) return failed;
-  const paths = names(diff);
-  if (!paths.length) return { why: 'nothing changed' };
-  const files = [];
-  for (const f of paths) {
-    let l;
-    try {
-      l = lstatSync(join(copy, f));
-    } catch {
-      continue; // deleted
-    }
-    if (l.isDirectory()) return { why: 'nested repo' };
-    if (l.isSymbolicLink()) {
-      const to = readlinkSync(join(copy, f));
-      if (leadsOut(f, to) || !inside(resolve(dirname(join(copy, f)), to), copy))
-        return { why: 'outside the folder' };
-    } else files.push(f);
-  }
-  if (filteredHere(git, join(realOf(rec.path), '.git', 'worktrees', basename(p.wt)), paths, files, p.wt))
-    return { why: 'git filter' };
-  const tree = git(['write-tree']);
-  if (tree.status !== 0) return failed;
-  const made = git(['commit-tree', String(tree.stdout).trim(), '-p', p.commit], words);
-  const tip = made.status === 0 ? String(made.stdout).trim() : '';
-  if (!/^[0-9a-f]{40,64}$/.test(tip)) return failed;
-  const ref = `refs/rhesa-made/${branch}`;
-  if (git(['update-ref', ref, tip]).status !== 0) return failed;
-  // Into the person's repo by its .git alone, none of it opening the run's folder: the commit's objects, the index, then
-  // the branch, only while it is still where the run began. The index first: a branch moved past an index left behind
-  // would have the person's next commit there delete the run's files.
-  const got = theirs(
-    ...['-c', 'gc.auto=0', '-c', 'maintenance.auto=false', 'fetch', '--quiet', '--no-tags'],
-    ...['--no-write-fetch-head', '--no-recurse-submodules', mine.own, ref],
-  );
-  git(['update-ref', '-d', ref]);
-  if (got.status !== 0) return failed;
-  if (!settle(p.commit, tip)) return staged() === 1 ? { why: 'staged' } : failed;
-  theirs('update-ref', `refs/heads/${branch}`, tip, p.commit);
-  // Where the branch is now says whether it's committed.
-  if (at() === tip) return { branch };
-  settle(tip, p.commit);
-  return failed;
-}
 /** One turn of the loop: how long to wait before the next. Paused, half a minute, asking Rhesa only for stops. */
 let lastReport = 0;
 /** A pause or resume Rhesa didn't take the answer for: the next look waits a few seconds rather than asking at once. */
@@ -7380,12 +7621,12 @@ export function sweepWallTries(run = spawnSync) {
   gone(HOME, CANARY_TRY);
   gone(tmpdir(), LOOK_TRY);
   sweepLaunches(run);
-  // A copy of Codex's settings with no run left to serve (46): its record gone, or told. A start in flight names its copy
+  // A copy of Codex's settings, or the note of what a run's folder began with, with no run left to serve (46): its record gone, or told. A start in flight names its copy
   // in its record before making it, so its copy is never taken.
   try {
     const all = started();
     for (const n of readdirSync(join(HOME, 'codex'))) {
-      const m = /^(.+)\.settings$/.exec(n);
+      const m = /^(.+)\.(?:settings|files(?:\.made)?)$/.exec(n);
       if (m && (!all[m[1]] || all[m[1]].told))
         rmSync(join(HOME, 'codex', n), { recursive: true, force: true });
     }
