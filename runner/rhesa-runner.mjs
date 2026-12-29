@@ -2628,6 +2628,13 @@ const worktreeGit = (repoPath, wt, args, o = {}, run = spawnSync) =>
  * read here, in the repo's own .git, which a run can't write.
  */
 const holdsSubmodule = (git) => holdsGitlink(git('ls-files', '--stage', '-z'));
+/**
+ * Whether git, run as `git` is, could start a filter's program: a `filter.…` setting is in the config it reads, or that
+ * couldn't be read. Without one no filter runs, whatever a run's .gitattributes or its files' names say; with one, a
+ * run chooses what goes through it (and a program like `python -m …` can load a file the run left), outside every wall:
+ * `status` and `add` both read files. So neither is run on a run's folder then.
+ */
+const mayFilter = (git) => git('config', '--name-only', '--get-regexp', '^filter\\.').status !== 1;
 /** What `ls-files --stage -z` or `ls-tree -r -z` says: a gitlink (`submodule`), none (false), or no answer (`unread`). */
 const holdsGitlink = (r) =>
   r.status !== 0
@@ -6803,7 +6810,7 @@ function tidyCodex(rec, run = spawnSync) {
   }
   const git = (...a) => worktreeGit(rec.path, p.wt, a, { maxBuffer: 256 * 1024 * 1024 }, run);
   // Kept for a person, changed or not: only git could say, and it isn't run there.
-  if (holdsSubmodule(git)) return;
+  if (holdsSubmodule(git) || mayFilter(git)) return;
   const st = git('status', '--porcelain', '--untracked-files=all');
   if (st.status === 0 && !String(st.stdout).trim()) dropWorktree(rec.path, p.wt, branch, run);
 }
@@ -6882,8 +6889,10 @@ export function commitRun(rec, title, run = spawnSync, copy = null) {
       200,
     )}\n\nWritten by Codex in a run Rhesa started on this computer; committed by Rhesa’s runner.`;
   if (copy) return commitCopy(rec, { branch, copy, git, words, name: userName, email: userEmail }, run);
+  if (mayFilter(git)) return { why: 'git filter' };
   const st = git('status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames');
-  if (st.status !== 0) return { why: 'commit failed' };
+  // A name that isn't UTF-8 reads as another here, so none of the checks below would look at that file.
+  if (st.status !== 0 || String(st.stdout).includes('\uFFFD')) return { why: 'commit failed' };
   const paths = String(st.stdout)
     .split('\0')
     .filter(Boolean)
