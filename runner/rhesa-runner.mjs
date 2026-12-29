@@ -7056,7 +7056,7 @@ function changedSince(rec, root, run = spawnSync, began = null) {
     return { changed, gone, base, now: noteOf(now) };
   } catch (err) {
     if (!(err instanceof Held)) log({ event: 'a run’s folder couldn’t be read' });
-    return err instanceof Held ? { why: err.message, base } : failed;
+    return { why: err instanceof Held ? err.message : failed.why, base };
   } finally {
     rules?.clear();
   }
@@ -7156,8 +7156,6 @@ export function commitRun(rec, title, run = spawnSync, copy = null) {
     settle(p.commit, was);
     return { branch };
   }
-  const begun = staged();
-  if (begun !== 0) return begun === 1 ? { why: 'staged' } : failed;
   const tree = copy ?? p.wt;
   // The person's setup, as plain values.
   const person = { person: true };
@@ -7173,25 +7171,32 @@ export function commitRun(rec, title, run = spawnSync, copy = null) {
   };
   const filterOf = (v) => (v === 'unspecified' || v === 'unset' ? '' : v);
   const since = changedSince(rec, tree, run);
-  if (since.why === TOO_MUCH) {
-    // A filter here is said first: its line warns of plain text, which this one doesn't.
-    const rules = theirRules([...since.base.values()].map((v) => v.path));
-    if (!rules) return held;
-    for (const a of rules.values()) {
+  const { changed = [], gone = [], base } = since;
+  const none = !since.why && !changed.length && !gone.length;
+  // A filter in the base is said before anything else that holds the run: its line alone warns of plain text, and a run
+  // could hide that by leaving a repository, a link out or too much. Where git can't say, the same line, but only if
+  // something else holds the run.
+  let unsaid = false;
+  const hold = (why) => (unsaid ? held : { why });
+  if (base?.size && !none) {
+    const rules = theirRules([...base.values()].map((v) => v.path));
+    unsaid = !rules;
+    for (const a of rules?.values() ?? []) {
       const v = filterOf(a.filter);
       if (v && v !== 'lfs') return heldFilter(v);
     }
   }
-  if (since.why) return { why: since.why };
-  const { changed, gone, base } = since;
-  if (!changed.length && !gone.length) return { why: 'nothing changed' };
+  if (since.why) return hold(since.why);
+  const begun = staged();
+  if (begun !== 0) return begun === 1 ? hold('staged') : failed;
+  if (none) return { why: 'nothing changed' };
   for (const f of changed) {
     // A file linked to another (a hard link): its bytes may be a file's anywhere on this disk.
-    if (f.mode !== '120000' && f.links > 1) return { why: 'outside the folder' };
+    if (f.mode !== '120000' && f.links > 1) return hold('outside the folder');
     if (f.mode !== '120000') continue;
     const to = readlinkSync(join(tree, f.at));
     if (leadsOut(f.at, to) || !inside(resolve(dirname(join(tree, f.at)), to), tree))
-      return { why: 'outside the folder' };
+      return hold('outside the folder');
   }
   // One that starts like a flag, or holds a newline, is none.
   const who = (k) => {
@@ -7200,7 +7205,7 @@ export function commitRun(rec, title, run = spawnSync, copy = null) {
     return /^[^-\s][^\0\r\n]{0,199}$/.test(v) ? v : '';
   };
   const [name, email] = [who('user.name'), who('user.email')];
-  if (!name || !email) return { why: 'git identity' };
+  if (!name || !email) return hold('git identity');
   const crlf = setting('core.autocrlf');
   if (crlf.status !== 0 && crlf.status !== 1) return held;
   // Set with no value it is on, as git reads it.
