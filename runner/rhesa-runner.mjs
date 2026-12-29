@@ -2408,7 +2408,28 @@ const ASKS_IN_WORKTREE = [
   '**/vendor/**',
   '**/lefthook*.yml',
   '**/lefthook*.yaml',
+  // Those above in the other letters a Mac's disk reads as theirs (foldName): `s` and `k` have one each.
+  '**/node_module?/**',
+  '**/lefthoo?*.yml',
+  '**/lefthoo?*.yaml',
 ];
+/**
+ * A name as a disk that ignores case may open it, to compare with a protected or special one. Such a disk folds more
+ * than case: a Mac's opens `.gitattribute\u017f` (a long s) as `.gitattributes`, and the Kelvin sign as `k`, `\u00df` as
+ * `ss`, `\ufb01` as `fi`; others leave out letters nobody sees. This folds all any of them does, and more (every
+ * compatibility form), so a name in doubt counts as the protected one. Only to refuse or hold by, never to allow by.
+ */
+export const foldName = (n) => {
+  const s = String(n);
+  if (/^[\0-\x7f]*$/.test(s)) return s.toLowerCase();
+  return s
+    .normalize('NFKC')
+    .replace(/\p{Default_Ignorable_Code_Point}/gu, '')
+    .toLowerCase()
+    .toUpperCase()
+    .toLowerCase()
+    .normalize('NFKC');
+};
 /**
  * In a strong run's worktree, the configs something runs later, denied at any depth as themselves and everything in
  * them: what Claude Code reads (its folder, MCP servers, the files it copies in), git's, hook managers', editors' and
@@ -2420,10 +2441,14 @@ const ASKS_IN_WORKTREE = [
  * Agents' instruction files, at any depth and in any case, with their variants (CLAUDE.local.md, AGENTS.override.md):
  * denied during a run, held at its push, and never the install's own (the review of 39d865243).
  */
-export const isAgentFile = (name) =>
+const agentName = (name) =>
   /^(claude|agents|gemini)(\.[^/]*)?\.md$/i.test(name) ||
   /^(\.cursorrules|copilot-instructions\.md)$/i.test(name);
-/** A name as a glob in any case, `[Cc][Ll]…`, since Claude Code's patterns match case as written. */
+export const isAgentFile = (name) => agentName(foldName(name));
+/**
+ * A name as a glob in any case, `[Cc][Ll]…`, since Claude Code's patterns match case as written. A Mac's sandbox folds
+ * the other letters itself (foldName; tried with sandbox-exec, 29 Dec 2026).
+ */
 const anyCase = (w) =>
   [...w].map((c) => (/[a-z]/i.test(c) ? `[${c.toUpperCase()}${c.toLowerCase()}]` : c)).join('');
 /** isAgentFile's names as Claude Code patterns, for the run-time deny. */
@@ -2493,11 +2518,8 @@ const RUN_LATER = [...RUN_LATER_NAMES.map(anyCase), ...AGENT_GLOBS];
 const NAMED = RUN_LATER_NAMES.map(
   (n) => new RegExp(`(?:^|/)${n.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]*')}(?:/|$)`, 'i'),
 );
-export const namedLater = (f) =>
-  NAMED.some((r) => r.test(String(f))) ||
-  String(f)
-    .split('/')
-    .some((x) => isAgentFile(x));
+const plainlyNamed = (f) => NAMED.some((r) => r.test(f)) || f.split('/').some((x) => agentName(x));
+export const namedLater = (f) => plainlyNamed(foldName(f));
 /**
  * Folders an install writes into, at any depth: a dot path inside one is the install's own. Skipped by that exact
  * name only, so a Node_Modules is walked like any other folder; held in any case when committed (the review on
@@ -2512,7 +2534,8 @@ const DEPS = ['node_modules', '.venv', 'venv', 'vendor'];
 export const DOT_HELD = (f) =>
   String(f)
     .split('/')
-    .some((x) => x.startsWith('.') || DEPS.includes(x.toLowerCase()) || isAgentFile(x));
+    .map(foldName)
+    .some((x) => x.startsWith('.') || DEPS.includes(x) || agentName(x));
 /** Git's id for a file or link as it is on disk, in the repo's own hash (sha1, or sha256 for 64-letter ids). */
 const blobOf = (f, isLink, algo, size, until) =>
   // Opened as it was listed, a plain file: a link or a pipe swapped in since throws (and holds), never followed or
@@ -2576,7 +2599,7 @@ export function heldOnDisk(wt, tip, algo, ignored) {
           if (++seen > max.entries || Date.now() > until) return null;
           if (!rel && e.name === '.git') continue;
           const p = rel ? `${rel}/${e.name}` : e.name;
-          const dot = dotted || e.name.startsWith('.');
+          const dot = dotted || foldName(e.name).startsWith('.');
           if (e.isDirectory()) {
             if (!dotted && DEPS.includes(e.name)) deps.push(p);
             else stack.push([p, dot]);
@@ -2625,7 +2648,17 @@ const userSettingsPath = () =>
  */
 const NO_HOOKS = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false'];
 /** What only reads, as this file asks it, and so runs no hook. Anything else is given hooksOff first. */
-const READS = ['rev-parse', 'symbolic-ref', 'ls-tree', 'cat-file', 'check-attr', 'diff-index', 'config'];
+const READS = [
+  'rev-parse',
+  'symbolic-ref',
+  'ls-tree',
+  'cat-file',
+  'check-attr',
+  'diff-index',
+  'config',
+  'grep',
+  'var',
+];
 /** What asks git for the hooks its config names. */
 const HOOKS_NAMED = ['config', '-z', '--name-only', '--get-regexp', '^hook\\..'];
 /** From its answer, each switched off by name (2.54 has no other way), or null where it can't be said. */
@@ -2791,14 +2824,15 @@ const readMax = () => ({
  * deny list (namedLater: the run-later configs and agents' files), never inside a dependency folder. One agent file
  * linked to another passes. A plain target (`docs/guide.md`, `cfg`, `tools/hooks`), or a dot one only the push would
  * hold (`.cache/hooks`, `.tmp/cfg`), would let the run's edits there be live under the protected name, past the
- * sandbox's deny, which goes by real path (the final pass on #669, and the review of this check).
+ * sandbox's deny, which goes by real path (the final pass on #669, and the review of this check). The target's name
+ * allows here, so it must be plainly that name, in any case (never by foldName).
  */
 const sameKind = (from, to) =>
   !(DOT_HELD(from) || namedLater(from)) ||
-  (namedLater(to) &&
+  (plainlyNamed(String(to)) &&
     !String(to)
       .split('/')
-      .some((x) => DEPS.includes(x.toLowerCase())));
+      .some((x) => DEPS.includes(foldName(x))));
 /**
  * Whether a link in the commit points at something in the tree (never .git), read by its letters. The OS follows a
  * target part by part, so letters prove nothing once a part is another link or a `..` comes after one: those are
@@ -2808,7 +2842,7 @@ const inTree = (at, target, paths, links) => {
   if (!target || target.length > 1024 || target.startsWith('/') || /[\0\\]/.test(target)) return false;
   if (target.split('/').slice(1).includes('..')) return false;
   const to = posix.normalize(posix.join(posix.dirname(at), target));
-  if (to.startsWith('../') || to === '..' || to === '.' || to.split('/')[0] === '.git' || !paths.has(to))
+  if (to.startsWith('../') || to === '..' || to === '.' || dotGit(to.split('/')[0]) || !paths.has(to))
     return false;
   const parts = to.split('/');
   return parts.every((_, i) => !links.has(parts.slice(0, i + 1).join('/'))) && sameKind(at, to);
@@ -2825,7 +2859,7 @@ const linkStaysIn = (f, wt) => {
       .join('/');
     return (
       to.startsWith(`${root}${sep}`) &&
-      !to.startsWith(`${join(root, '.git')}`) &&
+      !foldName(relative(root, to)).startsWith('.git') &&
       sameKind(name, relative(root, to).split(sep).join('/'))
     );
   } catch {
@@ -5875,8 +5909,13 @@ function stagedIn(gitDir, run, own) {
       .map((m) => [m[3], { id: m[2], mode: m[1] }]),
   );
 }
-/** Names a disk, or git on it, may read as `.git`: other cases, and with letters some disks leave out. */
-const dotGit = (n) => /^\.git$/i.test(n.replace(/[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/g, ''));
+/** Names a disk, or git on it, may read as `.git` (foldName). */
+const dotGit = (n) => foldName(n) === '.git';
+/** The same of `.gitattributes`: what git stores of the files beside it follows it, ignored or not. */
+const attributesFile = (n) => foldName(n) === '.gitattributes';
+/** One of those git reads here by its name on disk, and not by its name in a commit: what it says isn't known. */
+const oddAttributes = (paths) =>
+  paths.some((f) => attributesFile(posix.basename(f)) && posix.basename(f) !== '.gitattributes');
 /**
  * What asks which paths some .gitignore files ignore, or null where it can't: those files alone, written into a fresh
  * folder of this runner's, no global or system excludes, case as written. `add` puts one in, `ask` gives the ignored
@@ -5961,7 +6000,7 @@ const FSCK_WARN = [
 ].flatMap((id) => ['-c', `fetch.fsck.${id}=warn`]);
 /** CI configuration a push could run somewhere with someone's runners: never pushed by this computer (the review). */
 const CI_FILES =
-  /^(?:\.github\/(?:workflows|actions)\/|\.gitlab-ci\.ya?ml$|\.circleci\/|azure-pipelines\.ya?ml$|\.buildkite\/|Jenkinsfile$|bitbucket-pipelines\.ya?ml$|\.drone\.ya?ml$|\.travis\.ya?ml$|\.woodpecker(?:\.ya?ml|\/))/;
+  /^(?:\.github\/(?:workflows|actions)\/|\.gitlab-ci\.ya?ml$|\.circleci\/|azure-pipelines\.ya?ml$|\.buildkite\/|Jenkinsfile$|bitbucket-pipelines\.ya?ml$|\.drone\.ya?ml$|\.travis\.ya?ml$|\.woodpecker(?:\.ya?ml|\/))/i;
 /** Scratch for the push's checks, in this runner's own folder (which no run may write), never the system's temp. */
 const scratchDir = () => {
   const d = join(HOME, 'push', 'tmp');
@@ -6202,7 +6241,7 @@ export function openPull(jobId, rec, title, run = spawnSync, disk = rec?.push?.w
         .filter(Boolean),
     ),
   ];
-  if (touched.some((f) => CI_FILES.test(f))) return { why: 'workflow files' };
+  if (touched.some((f) => CI_FILES.test(foldName(f)))) return { why: 'workflow files' };
   // A submodule's commit, new or moved since the start: none of the checks reads what it holds. A person looks.
   if (gitlinksMoved(git, p.commit, tip)) return { why: 'submodule' };
   // Any other config the run committed, or left in its folder, waits for a person, named on its row (the lead's call
@@ -6626,7 +6665,7 @@ async function pushAndOpen(jobId) {
         rec.agent !== 'codex'
           ? null
           : taken?.why
-            ? taken
+            ? filterFirst(now, taken)
             : commitRun(now, printable(title), spawnSync, taken?.copy ?? null);
       if (made?.branch) startedKeep(jobId, { committed: true });
       out = made?.why
@@ -6931,7 +6970,8 @@ const NOT_UTF8 = 'a name that isn’t UTF-8';
 /**
  * The files and links in a folder, read here and never by git (R-638): name → { at (where it is), mode, id (git's id of
  * its bytes as they are), links }. No link is followed. A Mac's names are given in one spelling (NFC), as git does.
- * `rules` leaves out what isn't `kept` and is ignored, by the folder's own .gitignore files (ignoredHere). It throws a
+ * `rules` leaves out what isn't `kept` and is ignored, by the folder's own .gitignore files (ignoredHere), but never an
+ * attribute file: one of those is there, `ignored`. It throws a
  * reason, or an error, for anything it can't say: a repository inside (no git looks in one), a name that isn't UTF-8
  * (git and this file would call it by two names), more than readMax. `was`: what was there before; what
  * differs from it is counted against readMax by its size, before a byte of it is read.
@@ -6959,6 +6999,9 @@ function readFolder(root, algo, rules = null, kept = { file: () => true, folder:
         if (dotGit(name)) throw new Held('nested repo');
         const spelt = process.platform === 'darwin' ? name.normalize('NFC') : name;
         const it = { at: dir.at ? `${dir.at}/${name}` : name, p: dir.p ? `${dir.p}/${spelt}` : spelt };
+        // One a disk may read as `.gitignore`, and may not: what it leaves out isn't known.
+        if (rules && name !== '.gitignore' && foldName(name) === '.gitignore')
+          throw Error('a .gitignore oddly written');
         if (name === '.gitignore' && e.isFile() && rules) {
           const bytes = plainBytes(join(root, it.at), max.ignores - sum.ignores);
           sum.ignores += bytes.length;
@@ -6974,7 +7017,8 @@ function readFolder(root, algo, rules = null, kept = { file: () => true, folder:
     const gone = new Set(loose.filter((f) => ignored.has(f.dir ? `${f.p}/` : f.p)));
     level = [];
     for (const f of found) {
-      if (gone.has(f)) continue;
+      const hidden = gone.has(f);
+      if (hidden && (f.dir || !attributesFile(basename(f.p)))) continue;
       if (f.dir) {
         level.push(f);
         continue;
@@ -6990,6 +7034,7 @@ function readFolder(root, algo, rules = null, kept = { file: () => true, folder:
         id: blobOf(at, f.link, algo, st.size, until),
         size: st.size,
         links: st.nlink,
+        ...(hidden ? { ignored: true } : {}),
       };
       if (old && sized && (old.id !== it.id || old.mode !== it.mode)) count(st.size);
       out.set(f.p, it);
@@ -7056,7 +7101,7 @@ function changedSince(rec, root, run = spawnSync, began = null) {
     return { changed, gone, base, now: noteOf(now) };
   } catch (err) {
     if (!(err instanceof Held)) log({ event: 'a run’s folder couldn’t be read' });
-    return { why: err instanceof Held ? err.message : failed.why, base };
+    return err instanceof Held ? { why: err.message } : failed;
   } finally {
     rules?.clear();
   }
@@ -7095,10 +7140,87 @@ const endings = (a, autocrlf) => {
 /** Text with CRLF in it, as git's `auto` judges it. */
 const crlfText = (b) => b.includes('\r\n') && !b.includes(0) && !/\r(?!\n)/.test(b.toString('latin1'));
 const HELD_FILTER = 'git filter';
+const isLink = (f) => !!lstatSync(f, { throwIfNoEntry: false })?.isSymbolicLink();
 /** A run held for a filter, by its name where that is a plain one. */
 const heldFilter = (v) => ({
   why: /^[a-z][a-z-]{0,28}$/.test(v) ? `${HELD_FILTER} ${v}` : HELD_FILTER,
 });
+
+/**
+ * What says nothing of the run's files, or that git here isn't as it was: no filter is looked for. Nor over a submodule,
+ * whose line warns of more: git there can run what the run left.
+ */
+const NOT_ITS_FILES = [
+  'holds a submodule',
+  'no record',
+  'not its repo',
+  'not its branch',
+  'git moved',
+  'nothing changed',
+];
+/**
+ * What a held run says, a filter first: its line alone warns to look at .gitattributes before a commit in that folder,
+ * and a run could hide it by leaving something else to hold it for. Any filter named, but Git LFS, in the base commit's
+ * attribute files or in the person's own (the repo's info/attributes, their global and system files), whether or not a
+ * file here has it yet. Where that can't be read, the same line without a name: git warning of anything, an attribute
+ * file a disk alone reads as one (oddAttributes), the run's folder itself turned into a link.
+ */
+function filterFirst(rec, out, run = spawnSync) {
+  const p = rec?.push;
+  if (out?.why === 'git moved' && isLink(p.wt)) return { why: HELD_FILTER };
+  if (!out?.why || NOT_ITS_FILES.includes(out.why) || out.why.startsWith(`${HELD_FILTER} `)) return out;
+  if (isLink(p.wt)) return { why: HELD_FILTER };
+  // Its word on the base is only good while git is as the run found it (a run held before commitRun looked).
+  if (codexGitSum(rec.path, p.wt) !== p.files || gitConfigSum(rec.path) !== p.config)
+    return { why: 'git moved' };
+  try {
+    const gitDir = gitDirOf(rec.path, p.wt);
+    const names = gitAfter(gitDir, ['ls-tree', '-r', '-z', '--name-only', '--full-tree', p.commit], {}, run);
+    // `repo unread` says already that git gave no answer.
+    const unsaid =
+      out.why !== HELD_UNOPENED.unread &&
+      (names.status !== 0 || names.stderr || oddAttributes(String(names.stdout).split('\0')));
+    const tree = gitAfter(
+      gitDir,
+      [
+        ...[
+          'grep',
+          '--no-color',
+          '--no-line-number',
+          '--no-column',
+          '--no-heading',
+          '--no-break',
+          '-h',
+          '-a',
+        ],
+        ...['-F', '-e', 'filter=', p.commit, '--', ':(glob,icase)**/.gitattributes'],
+      ],
+      {},
+      run,
+    );
+    // 1: none of them says it.
+    if ((tree.status !== 0 && tree.status !== 1) || tree.stderr) return { why: HELD_FILTER };
+    const texts = [String(tree.stdout)];
+    const files = [join(realOf(rec.path), '.git', 'info', 'attributes')];
+    for (const k of ['GIT_ATTR_GLOBAL', 'GIT_ATTR_SYSTEM']) {
+      const r = gitAfter(gitDir, ['var', k], { person: true }, run);
+      // 1: this git has none.
+      if (r.status !== 0 && r.status !== 1) return { why: HELD_FILTER };
+      files.push(...String(r.stdout).split('\n').filter(Boolean));
+    }
+    for (const f of files) {
+      if (!isAbsolute(f) || inside(f, p.wt)) return { why: HELD_FILTER };
+      if (existsSync(f)) texts.push(readFileSync(f, 'utf8'));
+    }
+    for (const l of texts.join('\n').split('\n')) {
+      if (/^\s*#/.test(l)) continue;
+      for (const m of l.matchAll(/\sfilter=(\S+)/g)) if (m[1] !== 'lfs') return heldFilter(m[1]);
+    }
+    return unsaid ? { why: HELD_FILTER } : out;
+  } catch {
+    return { why: HELD_FILTER };
+  }
+}
 
 /**
  * Commits a Codex run's changes on its own branch, outside its sandbox (Codex can't: its .git is read-only), the same
@@ -7120,6 +7242,9 @@ const heldFilter = (v) => ({
  * Rhesa), that commit is the one, known by this runner's own note of it. Returns { branch } or { why }.
  */
 export function commitRun(rec, title, run = spawnSync, copy = null) {
+  return filterFirst(rec, commitMade(rec, title, run, copy), run);
+}
+function commitMade(rec, title, run, copy) {
   const p = rec?.push;
   if (!p || typeof p.wt !== 'string' || typeof rec.path !== 'string') return { why: 'no record' };
   // The product's connected repo, as the signed job named it and this computer's list allows (refusal), and no other.
@@ -7128,6 +7253,8 @@ export function commitRun(rec, title, run = spawnSync, copy = null) {
   if (!remote || !/^[0-9a-f]{40,64}$/.test(String(p.commit))) return { why: 'no record' };
   const branch = `worktree-${basename(p.wt)}`;
   if (branch === p.base) return { why: 'not its branch' };
+  // The folder itself a link now: what it leads to isn't the run's folder, whatever `.git` it holds.
+  if (isLink(p.wt)) return { why: 'git moved' };
   if (codexGitSum(rec.path, p.wt) !== p.files || gitConfigSum(rec.path) !== p.config)
     return { why: 'git moved' };
   const failed = { why: 'commit failed' };
@@ -7171,32 +7298,21 @@ export function commitRun(rec, title, run = spawnSync, copy = null) {
   };
   const filterOf = (v) => (v === 'unspecified' || v === 'unset' ? '' : v);
   const since = changedSince(rec, tree, run);
-  const { changed = [], gone = [], base } = since;
-  const none = !since.why && !changed.length && !gone.length;
-  // A filter in the base is said before anything else that holds the run: its line alone warns of plain text, and a run
-  // could hide that by leaving a repository, a link out or too much. Where git can't say, the same line, but only if
-  // something else holds the run.
-  let unsaid = false;
-  const hold = (why) => (unsaid ? held : { why });
-  if (base?.size && !none) {
-    const rules = theirRules([...base.values()].map((v) => v.path));
-    unsaid = !rules;
-    for (const a of rules?.values() ?? []) {
-      const v = filterOf(a.filter);
-      if (v && v !== 'lfs') return heldFilter(v);
-    }
-  }
-  if (since.why) return hold(since.why);
+  if (since.why) return { why: since.why };
+  const { changed, gone, base } = since;
   const begun = staged();
-  if (begun !== 0) return begun === 1 ? hold('staged') : failed;
-  if (none) return { why: 'nothing changed' };
+  if (begun !== 0) return begun === 1 ? { why: 'staged' } : failed;
+  if (!changed.length && !gone.length) return { why: 'nothing changed' };
+  // Never committed, being ignored, and never let stand: later commits there would follow it.
+  if (changed.some((f) => f.ignored)) return held;
+  if (oddAttributes([...base.values()].map((v) => v.path))) return held;
   for (const f of changed) {
     // A file linked to another (a hard link): its bytes may be a file's anywhere on this disk.
-    if (f.mode !== '120000' && f.links > 1) return hold('outside the folder');
+    if (f.mode !== '120000' && f.links > 1) return { why: 'outside the folder' };
     if (f.mode !== '120000') continue;
     const to = readlinkSync(join(tree, f.at));
     if (leadsOut(f.at, to) || !inside(resolve(dirname(join(tree, f.at)), to), tree))
-      return hold('outside the folder');
+      return { why: 'outside the folder' };
   }
   // One that starts like a flag, or holds a newline, is none.
   const who = (k) => {
@@ -7205,7 +7321,7 @@ export function commitRun(rec, title, run = spawnSync, copy = null) {
     return /^[^-\s][^\0\r\n]{0,199}$/.test(v) ? v : '';
   };
   const [name, email] = [who('user.name'), who('user.email')];
-  if (!name || !email) return hold('git identity');
+  if (!name || !email) return { why: 'git identity' };
   const crlf = setting('core.autocrlf');
   if (crlf.status !== 0 && crlf.status !== 1) return held;
   // Set with no value it is on, as git reads it.
