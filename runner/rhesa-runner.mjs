@@ -2506,6 +2506,8 @@ const RUN_LATER_NAMES = [
   '.clinerules',
   '.aider*',
   '.direnv',
+  // Where skills linked from .claude live, and what Codex reads as its own (R-638).
+  '.agents',
 ];
 /**
  * As patterns, each in any case: on a disk that ignores case, .CLAUDE is .claude (the review on e290ac799). Then
@@ -2835,12 +2837,20 @@ const sameKind = (from, to) =>
       .some((x) => DEPS.includes(foldName(x))));
 /**
  * Whether a link in the commit points at something in the tree (never .git), read by its letters. The OS follows a
- * target part by part, so letters prove nothing once a part is another link or a `..` comes after one: those are
+ * target part by part, so letters prove nothing once a part is another link or a `..` comes after a name: those are
  * refused, as is a target that is itself a link (the review's Medium). One doc linked to another beside it passes.
  */
 const inTree = (at, target, paths, links) => {
   if (!target || target.length > 1024 || target.startsWith('/') || /[\0\\]/.test(target)) return false;
-  if (target.split('/').slice(1).includes('..')) return false;
+  // Any number of `..` first: they climb from the link's own folder, and git keeps nothing under a link, so each of
+  // those folders is a real one.
+  if (
+    target
+      .replace(/^(?:\.\.(?:\/|$))+/, '')
+      .split('/')
+      .includes('..')
+  )
+    return false;
   const to = posix.normalize(posix.join(posix.dirname(at), target));
   if (to.startsWith('../') || to === '..' || to === '.' || dotGit(to.split('/')[0]) || !paths.has(to))
     return false;
@@ -4914,7 +4924,7 @@ function dropWorktree(repoPath, wt, branch, run = spawnSync) {
  * runner's environment; the task this file's own fixed text. Detached, so it outlives a restart of this runner; its exit
  * code lands in a file of this runner's own. Refused, nothing started: Codex not ready for that product here
  * (codexStates), a worktree that can't be made, a repo holding a link out of it, a base that carries its own Codex
- * settings (`.codex`: the installed Codex has no flag to leave a project's settings out), or a wall that doesn't hold
+ * settings (`.codex`, in any case and at any depth: the installed Codex has no flag to leave a project's settings out), or a wall that doesn't hold
  * for this run. Its short id back: its process id in hex.
  */
 export function startCodex(
@@ -4962,6 +4972,19 @@ export function startCodex(
         ? CODEX_NOT.submodule
         : CODEX_NOT.submoduleOnly,
     );
+  // In any case and at any depth: a Mac's disk opens .Codex as .codex, and Codex started in a folder below reads that one's.
+  const own = run(
+    'git',
+    [...NO_HOOKS, '-C', realOf(repo.path), 'ls-tree', '-r', '-z', '--name-only', '--full-tree', made.commit],
+    {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 60_000,
+      maxBuffer: 256 * 1024 * 1024,
+    },
+  );
+  if (own.status !== 0) throw refuse(CODEX_NOT.unread);
+  if (/(?:^|[/\0])\.codex(?:[/\0]|$)/.test(foldName(String(own.stdout)))) throw refuse(CODEX_NOT.settings);
   // Each file as the checkout left it, for noteOf; and why it can't be read, where that has words of its own.
   const folder = () => readFolder(made.wt, made.commit.length === 64 ? 'sha256' : 'sha1');
   const unread = (err) =>
@@ -4976,16 +4999,6 @@ export function startCodex(
     }
     throw refuse(why ?? 'the repo holds a link out of the run’s folder');
   }
-  const own = run(
-    'git',
-    [...NO_HOOKS, '-C', realOf(repo.path), 'ls-tree', '--name-only', made.commit, '.codex'],
-    {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    },
-  );
-  if (own.status !== 0 || String(own.stdout).trim())
-    throw refuse('the repo carries its own Codex settings (.codex)');
   const mac = platform === 'darwin';
   const wall = mac
     ? null
@@ -5198,6 +5211,7 @@ const CODEX_NOT = {
   // Said in full by the app (copy-runs.ts why): Claude Code can take the task, or isn't on this computer.
   submodule: 'the repo has a git submodule',
   submoduleOnly: 'the repo has a git submodule, and Claude Code isn’t here',
+  settings: 'the repo carries its own Codex settings (.codex)',
   unread: 'git couldn’t read the repo',
   git: 'git on this computer is older than 2.41',
   perl: 'perl isn’t on this computer',
@@ -6997,6 +7011,13 @@ function readFolder(root, algo, rules = null, kept = { file: () => true, folder:
         // The folder's own `.git`, and a wall try's file a crash left there (65), are nobody's work.
         if (!dir.at && (name === '.git' || name.startsWith(WALL_TRY))) continue;
         if (dotGit(name)) throw new Held('nested repo');
+        // Settings the next Codex opened there would follow, ignored or not. An empty folder isn't the run's: Codex's own
+        // box on Linux makes one, and leaves it when it is killed (tried with 0.179.0).
+        if (rules && foldName(name) === '.codex') {
+          const left = new Held('left codex settings');
+          if (!e.isDirectory()) throw left;
+          for (const _ of entriesOf(join(root, dir.at, name))) throw left;
+        }
         const spelt = process.platform === 'darwin' ? name.normalize('NFC') : name;
         const it = { at: dir.at ? `${dir.at}/${name}` : name, p: dir.p ? `${dir.p}/${spelt}` : spelt };
         // One a disk may read as `.gitignore`, and may not: what it leaves out isn't known.
