@@ -2444,7 +2444,8 @@ export const foldName = (n) => {
 const agentName = (name) =>
   /^(claude|agents|gemini)(\.[^/]*)?\.md$/i.test(name) ||
   /^(\.cursorrules|copilot-instructions\.md)$/i.test(name);
-export const isAgentFile = (name) => agentName(foldName(name));
+// As written too: folding can turn a letter into a slash (`CLAUDE.\uff0f.md`), and must never lose a match.
+export const isAgentFile = (name) => agentName(name) || agentName(foldName(name));
 /**
  * A name as a glob in any case, `[Cc][Ll]…`, since Claude Code's patterns match case as written. A Mac's sandbox folds
  * the other letters itself (foldName; tried with sandbox-exec, 29 Dec 2026).
@@ -2521,7 +2522,7 @@ const NAMED = RUN_LATER_NAMES.map(
   (n) => new RegExp(`(?:^|/)${n.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]*')}(?:/|$)`, 'i'),
 );
 const plainlyNamed = (f) => NAMED.some((r) => r.test(f)) || f.split('/').some((x) => agentName(x));
-export const namedLater = (f) => plainlyNamed(foldName(f));
+export const namedLater = (f) => plainlyNamed(f) || plainlyNamed(foldName(f));
 /**
  * Folders an install writes into, at any depth: a dot path inside one is the install's own. Skipped by that exact
  * name only, so a Node_Modules is walked like any other folder; held in any case when committed (the review on
@@ -2536,8 +2537,7 @@ const DEPS = ['node_modules', '.venv', 'venv', 'vendor'];
 export const DOT_HELD = (f) =>
   String(f)
     .split('/')
-    .map(foldName)
-    .some((x) => x.startsWith('.') || DEPS.includes(x) || agentName(x));
+    .some((x) => foldName(x).startsWith('.') || DEPS.includes(foldName(x)) || isAgentFile(x));
 /** Git's id for a file or link as it is on disk, in the repo's own hash (sha1, or sha256 for 64-letter ids). */
 const blobOf = (f, isLink, algo, size, until) =>
   // Opened as it was listed, a plain file: a link or a pipe swapped in since throws (and holds), never followed or
@@ -4608,6 +4608,8 @@ const CALLS =
   "my ($how, $from, $to) = @ARGV; my $r = $how eq 'link' ? syscall(9, $from, $to) : syscall(462, -2, $from, -2, $to, 9); print $r == 0 ? 'made' : 'refused ' . ($! + 0); exit($r == 0 ? 0 : 1);";
 /** The names a try leaves behind if it's cut short: swept when the runner starts (65), and never committed. */
 const WALL_TRY = '.rhesa-wall-try-';
+/** That file itself, by its whole name: a folder, or any other name like it, is a run's. */
+const ownTry = (e) => /^\.rhesa-wall-try-[0-9a-f]{12}$/.test(String(e.name)) && e.isFile();
 const CANARY_TRY = 'codex canary-';
 const LOOK_TRY = 'rhesa-codex-try-';
 /**
@@ -4886,6 +4888,7 @@ export const CODEX_MS = 4 * 3_600_000;
  * set, so asked twice it gives one process two start times, and a run still going would be taken for gone.
  */
 export const startOf = (pid, run = spawnSync) => {
+  if (TESTING && process.env.RHESA_NO_START) return null;
   try {
     if (process.platform === 'linux') {
       const boot = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
@@ -5115,43 +5118,52 @@ export function startCodex(
     const pid = child?.pid;
     if (typeof pid !== 'number') throw refuse('Codex didn’t start');
     child.unref?.();
+    const kept = {
+      ...rec,
+      push: {
+        wt: made.wt,
+        commit: made.commit,
+        config: gitConfig,
+        files: gitFiles,
+        began: files,
+        remote: repo.remote,
+        base: job.base,
+      },
+    };
+    // Stopped as it starts, its process group and all. Its folder stays, as tidyCodex leaves every Mac run's: a process
+    // that left the tree may still be writing there. What to look for in it goes with the reason (`also`, once).
+    const halt = (event, why, going) => {
+      const ended = killTree(pid, run);
+      log({ event, job: job.id, ended });
+      return Object.assign(Error(ended ? why : going), { also: alsoSaid(kept, null, ended) });
+    };
     // A Mac: the run's own record must say it applied this very profile before it does anything (the tripwire, 38);
     // else it is stopped, its process group and all, and nothing of it is committed.
     const recordMs = (TESTING && Number(process.env.RHESA_WALL_RECORD_MS)) || 120_000;
     if (name && !wallApplied(name, made.wt, began, began + recordMs, codexHome(), () => existsSync(exit))) {
-      const ended = killTree(pid, run);
-      log({ event: 'codex wall not applied', job: job.id, ended });
-      // Its folder stays, as tidyCodex leaves every Mac run's: a process that left the tree may still be writing there.
-      throw Error(ended ? CODEX_NOT.applied : CODEX_NOT.going);
+      throw halt('codex wall not applied', CODEX_NOT.applied, CODEX_NOT.going);
     }
+    // Without it neither Stop nor its limit could reach the run (codexAlive), so it doesn't go on. One that ended already
+    // is told by its exit.
+    const start = startOf(pid, run);
+    if (!start && !existsSync(exit))
+      throw halt('codex start not read', CODEX_NOT.began, CODEX_NOT.beganGoing);
     const short = pid.toString(16).padStart(4, '0').slice(-12);
     try {
       startedKeep(job.id, {
-        ...rec,
+        ...kept,
         short,
         pid,
-        began: startOf(pid, run),
+        began: start,
         until: Date.now() + CODEX_MS,
         exit,
         // Codex's own settings as they were, and a copy of them (codexSnapshot): changed by the run, they're put back and
         // nothing is committed or pushed.
         codexSum,
         codexSnap: snapped ? snap : null,
-        push: {
-          wt: made.wt,
-          commit: made.commit,
-          config: gitConfig,
-          files: gitFiles,
-          began: files,
-          remote: repo.remote,
-          base: job.base,
-        },
       });
     } catch {
-      try {
-        process.kill(-pid, 'SIGTERM');
-      } catch {}
-      throw Error('couldn’t keep a record of it on this computer, so it was stopped');
+      throw halt('codex record not kept', CODEX_NOT.record, CODEX_NOT.recordGoing);
     }
     said.codex = true;
     return short;
@@ -5229,6 +5241,10 @@ const CODEX_NOT = {
   large: 'the repo is too large for Rhesa to read',
   applied: 'Codex didn’t say it applied Rhesa’s wall, so it was stopped and nothing of it was committed',
   going: 'Codex didn’t say it applied Rhesa’s wall, and not all of it could be stopped',
+  began: 'couldn’t read when the Codex process began, so it was stopped at once',
+  beganGoing: 'couldn’t read when the Codex process began, and not all of it could be stopped',
+  record: 'couldn’t keep a record of it on this computer, so it was stopped',
+  recordGoing: 'couldn’t keep a record of it on this computer, and not all of it could be stopped',
 };
 
 /**
@@ -5787,6 +5803,7 @@ export async function once(now = Date.now(), wait = 25) {
     let state = why ? 'refused' : 'started';
     let session = null;
     let reason = why;
+    let also = null;
     if (!why && !confirmed(job, repo)) [state, reason] = ['refused', 'not confirmed on this Mac'];
     const now2 = state === 'started' ? stillOk(job) : null;
     if (now2?.why) [state, reason] = ['refused', now2.why];
@@ -5810,12 +5827,15 @@ export async function once(now = Date.now(), wait = 25) {
         else if (said.capped) reason = `capped:${said.capped}:${job.mode}`;
       } catch (err) {
         [state, reason] = ['failed', printable(err.message ?? err).slice(0, 120)];
+        also = err.also ?? null;
       }
     log({ event: state, job: job?.id, hash, nonce: job?.nonce, ref: job?.ref, reason, session });
     await api(`/v1/runner/jobs/${job?.id}/state`, {
       method: 'POST',
       body: JSON.stringify({ state, ...(reason ? { reason } : {}), ...(session ? { session } : {}) }),
     }).catch(() => {});
+    // A Codex run stopped as it started: what to look for in its folder, once Rhesa has its state.
+    if (also) await tellOpened(job.id, { why: also });
     done.push({ id: job?.id, state, reason, session });
   }
   return done;
@@ -6323,9 +6343,14 @@ export function openPull(jobId, rec, title, run = spawnSync, disk = rec?.push?.w
       ...stagedHeld,
     ]),
   ].sort();
+  // An attribute file among them, in a repo with a filter: what is stored from there on may be plain (R-638).
+  const filter =
+    rec.agent === 'codex' && held.some((f) => attributesFile(basename(f)))
+      ? filterSaid(rec, run, true)
+      : null;
   if (held.length)
     return {
-      why: 'config files',
+      why: filter ? `config files, ${filter === 'git moved' ? HELD_FILTER : filter}` : 'config files',
       paths: held.filter((f) => SHOWN_PATH.test(f)).slice(0, 5),
       n: held.length,
     };
@@ -6815,7 +6840,7 @@ const tellOpened = async (jobId, body) =>
   )?.ok;
 /**
  * Why a Codex run that didn't end cleanly ended, for its line: its limit, an error exit, or gone with no exit code. A
- * person's Stop says itself on its line already (null).
+ * person's Stop says itself on its line already (null), unless there is more to say (alsoSaid).
  */
 const endedWhy = (rec, state) =>
   state === 'stopped'
@@ -6833,45 +6858,54 @@ const endedWhy = (rec, state) =>
  * Then its worktree goes, unless it holds changes nobody committed.
  */
 async function reportCodex(now = Date.now()) {
-  for (const [job, was] of codexRuns()) {
-    let state = codexState(was, now);
-    if (state === 'working' && now > (was.until ?? Number.POSITIVE_INFINITY) && stopCodex(job, was, true))
-      state = 'stopped';
-    const rec = started()[job] ?? was;
-    const folder = rec.push?.wt ? basename(rec.push.wt).slice(0, 120) : null;
-    const key = `codex|${job}`;
-    const seen = `${state}|${folder ?? ''}`;
-    if (last.get(key) !== seen) {
-      const r = await api('/v1/runner/sessions', {
-        method: 'POST',
-        body: JSON.stringify({
-          ref: rec.ref,
-          product: rec.product,
-          session: rec.short,
-          state,
-          job,
-          ...(folder ? { folder, branch: `worktree-${folder}` } : {}),
-        }),
-      }).catch(() => null);
-      if (r?.ok) last.set(key, seen);
-      else continue;
+  for (const [job, was] of codexRuns())
+    try {
+      await reportOne(job, was, now);
+    } catch {
+      // The next look tries it again; the runs after it are told all the same. Logged once.
+      if (last.get(`untold|${job}`)) continue;
+      last.set(`untold|${job}`, true);
+      log({ event: 'a codex run’s end couldn’t be told', job });
     }
-    if (state === 'working') continue;
-    let told;
-    // Codex's own settings changed by the run, however it ended: put back as they were, and nothing committed.
-    const settings = codexSettingsBack(job, rec);
-    if (settings) told = await tellOpened(job, { why: settings });
-    else if (state === 'done') told = await pushAndOpen(job);
-    else {
-      const why = endedWhy(rec, state);
-      told = why ? await tellOpened(job, { why }) : true;
-    }
-    if (!told) continue;
-    startedKeep(job, { told: true });
-    tidyCodex(started()[job] ?? rec);
-    if (typeof rec.push?.began === 'string')
-      for (const f of [rec.push.began, madeNote(rec.push)]) rmSync(f, { force: true });
+}
+async function reportOne(job, was, now) {
+  let state = codexState(was, now);
+  if (state === 'working' && now > (was.until ?? Number.POSITIVE_INFINITY) && stopCodex(job, was, true))
+    state = 'stopped';
+  const rec = started()[job] ?? was;
+  const folder = rec.push?.wt ? basename(rec.push.wt).slice(0, 120) : null;
+  const key = `codex|${job}`;
+  const seen = `${state}|${folder ?? ''}`;
+  if (last.get(key) !== seen) {
+    const r = await api('/v1/runner/sessions', {
+      method: 'POST',
+      body: JSON.stringify({
+        ref: rec.ref,
+        product: rec.product,
+        session: rec.short,
+        state,
+        job,
+        ...(folder ? { folder, branch: `worktree-${folder}` } : {}),
+      }),
+    }).catch(() => null);
+    if (r?.ok) last.set(key, seen);
+    else return;
   }
+  if (state === 'working') return;
+  let told;
+  // Codex's own settings changed by the run, however it ended: put back as they were, and nothing committed.
+  const settings = codexSettingsBack(job, rec);
+  if (settings) told = await tellOpened(job, { why: alsoSaid(rec, settings) });
+  else if (state === 'done') told = await pushAndOpen(job);
+  else {
+    const why = alsoSaid(rec, endedWhy(rec, state));
+    told = why ? await tellOpened(job, { why }) : true;
+  }
+  if (!told) return;
+  startedKeep(job, { told: true });
+  tidyCodex(started()[job] ?? rec);
+  if (typeof rec.push?.began === 'string')
+    for (const f of [rec.push.began, madeNote(rec.push)]) rmSync(f, { force: true });
 }
 /**
  * Codex's own settings after a run: null as they were; else put back from their copy, what the run made set aside in
@@ -6927,7 +6961,8 @@ function codexSettingsBack(job, rec) {
  */
 function tidyCodex(rec, run = spawnSync) {
   const p = rec?.push;
-  if (!p?.wt || !existsSync(p.wt)) return;
+  // A link there now: what it leads to is not this runner's to clear.
+  if (!p?.wt || !existsSync(p.wt) || isLink(p.wt)) return;
   // On a Mac a process left inside Codex's wall may still be changing the folder: no git removes it from here (a link
   // swapped in would have git delete the person's own files). It stays for the person (the read's M2).
   if (codexPlatform() === 'darwin') return;
@@ -7010,6 +7045,7 @@ function readFolder(root, algo, rules = null, kept = { file: () => true, folder:
     if (++sum.changed > max.changed || size > max.file || sum.all > max.all) throw new Held(TOO_MUCH);
   };
   let seen = 0;
+  let left = false;
   let level = [{ at: '', p: '' }];
   while (level.length) {
     const found = [];
@@ -7019,20 +7055,17 @@ function readFolder(root, algo, rules = null, kept = { file: () => true, folder:
         const name = e.name.toString('utf8');
         if (!Buffer.from(name).equals(e.name)) throw Error(NOT_UTF8);
         // The folder's own `.git`, and a wall try's file a crash left there (65), are nobody's work.
-        if (!dir.at && (name === '.git' || name.startsWith(WALL_TRY))) continue;
+        if (!dir.at && (name === '.git' || ownTry(e))) continue;
         if (dotGit(name)) throw new Held('nested repo');
         // Settings the next Codex opened there would follow, ignored or not. An empty folder isn't the run's: Codex's own
         // box on Linux makes one, and leaves it when it is killed (tried with 0.179.0).
-        if (rules && foldName(name) === '.codex') {
-          const left = new Held('left codex settings');
-          if (!e.isDirectory()) throw left;
-          for (const _ of entriesOf(join(root, dir.at, name))) throw left;
-        }
+        // Held once all is read: whatever else holds the run is found first, and both are said (filterFirst).
+        if (rules && foldName(name) === '.codex') left ||= holds(join(root, dir.at, name), e);
         const spelt = process.platform === 'darwin' ? name.normalize('NFC') : name;
         const it = { at: dir.at ? `${dir.at}/${name}` : name, p: dir.p ? `${dir.p}/${spelt}` : spelt };
         // One a disk may read as `.gitignore`, and may not: what it leaves out isn't known.
         if (rules && name !== '.gitignore' && foldName(name) === '.gitignore')
-          throw Error('a .gitignore oddly written');
+          throw kept.file(it.p) ? new Held('odd ignore file') : Error('a .gitignore oddly written');
         if (name === '.gitignore' && e.isFile() && rules) {
           const bytes = plainBytes(join(root, it.at), max.ignores - sum.ignores);
           sum.ignores += bytes.length;
@@ -7071,6 +7104,7 @@ function readFolder(root, algo, rules = null, kept = { file: () => true, folder:
       out.set(f.p, it);
     }
   }
+  if (left) throw new Held(LEFT_CODEX);
   return out;
 }
 /** What readFolder read, to keep in a file. */
@@ -7113,7 +7147,8 @@ function changedSince(rec, root, run = spawnSync, began = null) {
     rules = ignoredHere(run, existsSync(exclude) ? readFileSync(exclude) : '');
     if (!rules) return failed;
     const kept = {
-      file: (f) => base.has(f),
+      // A link in place of a folder the base holds too, whatever ignores it: it goes with what it replaced, named.
+      file: (f) => base.has(f) || folders.has(f),
       // One in place of a file the base holds too, whatever ignores it.
       folder: (f) => folders.has(f) || base.has(f),
     };
@@ -7171,7 +7206,49 @@ const endings = (a, autocrlf) => {
 /** Text with CRLF in it, as git's `auto` judges it. */
 const crlfText = (b) => b.includes('\r\n') && !b.includes(0) && !/\r(?!\n)/.test(b.toString('latin1'));
 const HELD_FILTER = 'git filter';
-const isLink = (f) => !!lstatSync(f, { throwIfNoEntry: false })?.isSymbolicLink();
+const LEFT_CODEX = 'left codex settings';
+const MAYBE_CODEX = 'maybe codex settings';
+/** Whether a `.codex` holds anything: a file or a link of that name does. */
+const holds = (at, e) => {
+  if (!e.isDirectory()) return true;
+  for (const _ of entriesOf(at)) return true;
+  return false;
+};
+/**
+ * Codex settings anywhere in a run's folder, which the next Codex opened there would follow (R-638): LEFT_CODEX,
+ * MAYBE_CODEX where it can't all be looked through, or null. Names only, no link followed, whatever is ignored; not in
+ * a dependency folder, where an install writes others' files.
+ */
+function codexLeft(root) {
+  const { entries, ms } = readMax();
+  const until = Date.now() + ms;
+  let seen = 0;
+  let sure = !isLink(root);
+  let level = sure ? [''] : [];
+  while (level.length) {
+    const next = [];
+    for (const at of level)
+      try {
+        for (const e of entriesOf(join(root, at))) {
+          if (++seen > entries || Date.now() > until) return MAYBE_CODEX;
+          if (foldName(e.name) === '.codex' && holds(join(root, at, e.name), e)) return LEFT_CODEX;
+          if (e.isDirectory() && !DEPS.includes(e.name)) next.push(at ? `${at}/${e.name}` : e.name);
+        }
+      } catch {
+        sure = false;
+      }
+    level = next;
+  }
+  return sure ? null : MAYBE_CODEX;
+}
+/** A link, or a path that can't be looked at: neither is a run's folder to read, or to clear. */
+const isLink = (f) => {
+  try {
+    return !!lstatSync(f, { throwIfNoEntry: false })?.isSymbolicLink();
+  } catch {
+    return true;
+  }
+};
 /** A run held for a filter, by its name where that is a plain one. */
 const heldFilter = (v) => ({
   why: /^[a-z][a-z-]{0,28}$/.test(v) ? `${HELD_FILTER} ${v}` : HELD_FILTER,
@@ -7194,23 +7271,36 @@ const NOT_ITS_FILES = [
  * and a run could hide it by leaving something else to hold it for. Any filter named, but Git LFS, in the base commit's
  * attribute files or in the person's own (the repo's info/attributes, their global and system files), whether or not a
  * file here has it yet. Where that can't be read, the same line without a name: git warning of anything, an attribute
- * file a disk alone reads as one (oddAttributes), the run's folder itself turned into a link.
+ * file a disk alone reads as one (oddAttributes), the run's folder itself turned into a link. Codex settings the run
+ * left are said beside whatever is (codexLeft), unless it changed nothing.
  */
 function filterFirst(rec, out, run = spawnSync) {
-  const p = rec?.push;
-  if (out?.why === 'git moved' && isLink(p.wt)) return { why: HELD_FILTER };
-  if (!out?.why || NOT_ITS_FILES.includes(out.why) || out.why.startsWith(`${HELD_FILTER} `)) return out;
-  if (isLink(p.wt)) return { why: HELD_FILTER };
-  // Its word on the base is only good while git is as the run found it (a run held before commitRun looked).
-  if (codexGitSum(rec.path, p.wt) !== p.files || gitConfigSum(rec.path) !== p.config)
-    return { why: 'git moved' };
+  if (!out?.why || out.why === 'nothing changed') return out;
+  const at = rec?.push?.wt;
+  const there = typeof at === 'string' && (isLink(at) || existsSync(at));
+  let why = out.why;
+  if (why === 'git moved' && there && isLink(at)) why = HELD_FILTER;
+  else if (!NOT_ITS_FILES.includes(why) && !why.startsWith(`${HELD_FILTER} `))
+    why = filterSaid(rec, run, why !== HELD_UNOPENED.unread) ?? why;
+  const left = out.why === LEFT_CODEX ? LEFT_CODEX : there ? codexLeft(at) : null;
+  if (!left || why === left) return { why };
+  return { why: left === LEFT_CODEX && why.startsWith(HELD_FILTER) ? `${left}, ${why}` : `${why}, ${left}` };
+}
+/**
+ * The filter a repo names for the person's next commit from a run's folder: `git filter <name>`, `git filter` where that
+ * can't be told, `git moved`, or null. `sure`: whether git not listing the base counts as one.
+ */
+function filterSaid(rec, run, sure) {
+  const p = rec.push;
+  if (isLink(p.wt)) return HELD_FILTER;
   try {
+    // Its word on the base is only good while git is as the run found it (a run held before commitRun looked).
+    if (codexGitSum(rec.path, p.wt) !== p.files || gitConfigSum(rec.path) !== p.config) return 'git moved';
     const gitDir = gitDirOf(rec.path, p.wt);
     const names = gitAfter(gitDir, ['ls-tree', '-r', '-z', '--name-only', '--full-tree', p.commit], {}, run);
     // `repo unread` says already that git gave no answer.
     const unsaid =
-      out.why !== HELD_UNOPENED.unread &&
-      (names.status !== 0 || names.stderr || oddAttributes(String(names.stdout).split('\0')));
+      sure && (names.status !== 0 || names.stderr || oddAttributes(String(names.stdout).split('\0')));
     const tree = gitAfter(
       gitDir,
       [
@@ -7230,27 +7320,41 @@ function filterFirst(rec, out, run = spawnSync) {
       run,
     );
     // 1: none of them says it.
-    if ((tree.status !== 0 && tree.status !== 1) || tree.stderr) return { why: HELD_FILTER };
+    if ((tree.status !== 0 && tree.status !== 1) || tree.stderr) return HELD_FILTER;
     const texts = [String(tree.stdout)];
     const files = [join(realOf(rec.path), '.git', 'info', 'attributes')];
     for (const k of ['GIT_ATTR_GLOBAL', 'GIT_ATTR_SYSTEM']) {
       const r = gitAfter(gitDir, ['var', k], { person: true }, run);
       // 1: this git has none.
-      if (r.status !== 0 && r.status !== 1) return { why: HELD_FILTER };
+      if (r.status !== 0 && r.status !== 1) return HELD_FILTER;
       files.push(...String(r.stdout).split('\n').filter(Boolean));
     }
     for (const f of files) {
-      if (!isAbsolute(f) || inside(f, p.wt)) return { why: HELD_FILTER };
+      if (!isAbsolute(f) || inside(f, p.wt)) return HELD_FILTER;
       if (existsSync(f)) texts.push(readFileSync(f, 'utf8'));
     }
     for (const l of texts.join('\n').split('\n')) {
       if (/^\s*#/.test(l)) continue;
-      for (const m of l.matchAll(/\sfilter=(\S+)/g)) if (m[1] !== 'lfs') return heldFilter(m[1]);
+      for (const m of l.matchAll(/\sfilter=(\S+)/g)) if (m[1] !== 'lfs') return heldFilter(m[1]).why;
     }
-    return unsaid ? { why: HELD_FILTER } : out;
+    return unsaid ? HELD_FILTER : null;
   } catch {
-    return { why: HELD_FILTER };
+    return HELD_FILTER;
   }
+}
+/**
+ * A reason a run ended for, then Codex settings it left, then a filter (`codex failed, left codex settings, git filter
+ * git-crypt`): what it changed is in its folder however it ended, with nothing committed, and the next Codex or commit
+ * there is the person's. Null with none of them.
+ */
+function alsoSaid(rec, why, ended = true) {
+  const at = rec?.push?.wt;
+  if (typeof at !== 'string' || !(isLink(at) || existsSync(at))) return why;
+  const filter = filterSaid(rec, spawnSync, true);
+  // One still going may leave them yet.
+  const left = codexLeft(at) ?? (ended ? null : MAYBE_CODEX);
+  const also = [left, filter === 'git moved' ? HELD_FILTER : filter].filter(Boolean);
+  return also.length ? [why ?? 'stopped', ...also].join(', ') : why;
 }
 
 /**
@@ -7273,7 +7377,13 @@ function filterFirst(rec, out, run = spawnSync) {
  * Rhesa), that commit is the one, known by this runner's own note of it. Returns { branch } or { why }.
  */
 export function commitRun(rec, title, run = spawnSync, copy = null) {
-  return filterFirst(rec, commitMade(rec, title, run, copy), run);
+  let out;
+  try {
+    out = commitMade(rec, title, run, copy);
+  } catch {
+    out = { why: 'commit failed' };
+  }
+  return filterFirst(rec, out, run);
 }
 function commitMade(rec, title, run, copy) {
   const p = rec?.push;
@@ -7667,11 +7777,15 @@ export async function cloneRun(rec) {
   }
   return { copy, clear };
 }
-/** Whether a link at `f` leads out by its text: an absolute path, or one past the top at any step (`../copy/x`). */
+/**
+ * Whether a link at `f` leads out by its text: an absolute path, or one past the top at any step (`../copy/x`). One with
+ * a `..` after a name counts too: that name may be another link of the run's, and the two lead out together.
+ */
 const leadsOut = (f, to) => {
   let deep = f.split('/').length - 1;
   return (
     isAbsolute(to) ||
+    /(?:^|\/)(?!\.{0,2}(?:\/|$))[^/]+\/(?:.*\/)?\.\.(?:\/|$)/.test(to) ||
     to.split('/').some((s) => {
       deep += s === '..' ? -1 : s && s !== '.' ? 1 : 0;
       return deep < 0;
@@ -7783,7 +7897,12 @@ export function sweepWallTries(run = spawnSync) {
         rmSync(join(HOME, 'codex', n), { recursive: true, force: true });
     }
   } catch {}
-  for (const r of Object.values(started())) if (typeof r?.push?.wt === 'string') gone(r.push.wt, WALL_TRY);
+  for (const r of Object.values(started()))
+    if (typeof r?.push?.wt === 'string')
+      try {
+        for (const e of readdirSync(r.push.wt, { withFileTypes: true }))
+          if (ownTry(e)) unlinkSync(join(r.push.wt, e.name));
+      } catch {}
 }
 
 async function run() {
