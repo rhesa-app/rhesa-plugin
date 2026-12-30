@@ -1105,85 +1105,120 @@ const keysSorted = (o) =>
  * by guessing it. Made aside and linked in, so two hooks starting at once read the same key.
  */
 const KEY_REFUSED = 'prompt-key refused';
+const NEXT_REFUSED = 'prompt-key.next refused';
 const KEY_UNMADE = 'prompt-key not made';
+const KEY_WHYS = [KEY_REFUSED, NEXT_REFUSED, KEY_UNMADE];
+/** A file there that isn't one to use, and which: its path is for the person's own screen (keyWords), nothing else. */
+const refusedKey = (why, at) => Object.assign(new Error(why), { at });
 /**
- * What the person reads when no prompt can go to Rhesa for its key: at the session's start (Claude Code 2.1.348 shows a
- * SessionStart hook's systemMessage, and nothing a PermissionRequest hook says without a decision).
+ * What the person reads when no prompt can go to Rhesa for this computer's key, or null when it is fine (made here when
+ * there is none): at the session's start (Claude Code 2.1.348 shows a SessionStart hook's systemMessage, and nothing a
+ * PermissionRequest hook says without a decision). The path is said there alone: never sent, logged or told the model.
  */
-const KEY_WORDS = {
-  [KEY_REFUSED]:
-    "Rhesa can't send permission prompts: its prompt-key file must be your own, mode 600, not a link. Delete it and the next prompt makes a new one.",
-  [KEY_UNMADE]: "Rhesa couldn't make its prompt-key file. The next prompt tries again.",
-};
-/** The words for this computer's key as it is now, or null when it is fine (made here when there is none). */
 const keyWords = () => {
   try {
     promptKey();
     return null;
   } catch (e) {
-    return KEY_WORDS[e?.message] ?? null;
+    if (e?.at)
+      return `Permission prompts can't reach Rhesa from this computer, so answer them here. Rhesa can't use one of its own files. Delete it, and the next prompt makes a new one: ${e.at}`;
+    return e?.message === KEY_UNMADE
+      ? "Rhesa couldn't make its prompt-key file, so answer permission prompts here. The next prompt tries again."
+      : null;
   }
 };
 const promptKey = () => {
   const f = join(HOME, 'prompt-key');
-  // Read through the open file only: a regular file of this account's, mode 600, never a link (O_NOFOLLOW).
-  const read = (at = f) => {
+  // Read through the open file only: a regular file of this account's, mode 600, never a link (O_NOFOLLOW). `id` says
+  // which file it was, times and all: an inode alone is used again.
+  const read = (at = f, refused = KEY_REFUSED) => {
     let fd;
     try {
       fd = openSync(at, constants.O_RDONLY | constants.O_NOFOLLOW);
     } catch (e) {
       if (e?.code === 'ENOENT') return null;
-      throw new Error(KEY_REFUSED);
+      throw refusedKey(refused, at);
     }
     try {
-      const st = fstatSync(fd);
-      if (!st.isFile() || st.uid !== process.getuid() || (st.mode & 0o777) !== 0o600)
-        throw new Error(KEY_REFUSED);
-      return readFileSync(fd);
+      const st = fstatSync(fd, { bigint: true });
+      if (!st.isFile() || st.uid !== BigInt(process.getuid()) || (st.mode & 0o777n) !== 0o600n)
+        throw refusedKey(refused, at);
+      // Swapped by another hook since it was opened: the one there now is read.
+      if (!st.nlink) return read(at, refused);
+      return { key: readFileSync(fd), id: `${st.ino}-${st.size}-${st.mtimeNs}-${st.ctimeNs}` };
     } finally {
       closeSync(fd);
     }
   };
-  const aside = (end) => `${f}.${process.pid}.${randomBytes(4).toString('hex')}.${end}`;
-  // A new key made aside and linked in, never over one: two hooks starting at once both read the one that landed. A
-  // moment with none (another hook moving a bad one aside) is waited out, a few milliseconds at most.
-  const placed = () => {
-    const tmp = aside('new');
-    mkdirSync(HOME, { recursive: true, mode: 0o700 });
-    writeFileSync(tmp, randomBytes(32), { mode: 0o600, flag: 'wx' });
-    try {
-      linkSync(tmp, f);
-    } catch {}
-    rmSync(tmp, { force: true });
-    for (let n = 0; n < 50; n++) {
-      const key = read();
-      if (key) return key;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2); // honesty: a 2 ms pause in a hook; moves no stage
-    }
-    return null;
+  const next = `${f}.next-`;
+  const aside = () => `${f}.${process.pid}.${randomBytes(4).toString('hex')}.new`;
+  // Those half made too, which a stopped hook left: one still at work finds its own gone and starts again.
+  const clear = (but) => {
+    for (const n of readdirSync(HOME))
+      if (/^prompt-key\.(next-.*|.*\.new)$/.test(n) && join(HOME, n) !== but)
+        rmSync(join(HOME, n), { force: true });
   };
-  let key = read();
-  if (key && key.length !== 32) {
-    // The wrong length: moved aside, and a new one linked in. Should another hook have just put a good one there, the
-    // one moved is that one: it goes back, and both use it.
-    const old = aside('old');
+  // A new key made aside and linked in, never over one: of hooks starting at once, the first wins. True when it's this one's.
+  const place = (at) => {
+    const tmp = aside();
     try {
-      renameSync(f, old);
-      if (read(old)?.length === 32) linkSync(old, f);
-    } catch {}
-    rmSync(old, { force: true });
-    key = null;
-  }
-  if (!key) {
-    try {
-      key = placed();
-    } catch (e) {
-      if (e?.message === KEY_REFUSED) throw e; // one landed, and it isn't one to use
+      writeFileSync(tmp, randomBytes(32), { mode: 0o600, flag: 'wx' });
+      try {
+        linkSync(tmp, at);
+        return true;
+      } catch {
+        return false;
+      }
+    } finally {
+      rmSync(tmp, { force: true });
     }
-    if (!key) throw new Error(KEY_UNMADE);
+  };
+  /**
+   * The wrong length (R-658): every hook that saw this very file takes the one replacement waiting beside it, named for
+   * it, and swaps it in whole, so there's never a moment with no key for another hook to fill. It stays there for a hook
+   * still on its way, until the next damage or a deleted key clears it. No lock: a hook stopped midway holds up nothing.
+   * Looking and swapping are two steps: a hook held up between them, while the key is replaced and damaged and replaced
+   * again, can put the older key back over the newer. A prompt sent under the newer is then asked on the computer.
+   */
+  const mend = (id) => {
+    const at = next + id;
+    const mine = place(at);
+    const its = read(at, NEXT_REFUSED);
+    if (!its) return;
+    if (its.key.length !== 32) throw refusedKey(NEXT_REFUSED, at);
+    // A copy, never a link: sharing an inode, clearing one would change the other's times, and so its name here.
+    const tmp = aside();
+    try {
+      writeFileSync(tmp, its.key, { mode: 0o600, flag: 'wx' });
+      // Only over the file it was made for: one that changed meanwhile is read again, and what was made for it goes.
+      if (read()?.id !== id) {
+        if (mine) rmSync(at, { force: true });
+        return;
+      }
+      renameSync(tmp, f);
+      // After the swap: a half-made file can share the damaged one's inode, and clearing it would change its times.
+      clear(at);
+    } finally {
+      rmSync(tmp, { force: true });
+    }
+  };
+  // A good key is one read and nothing else. After any change, the one on the disk is read again.
+  for (let n = 0; n < 50; n++) {
+    try {
+      const had = read();
+      if (had?.key.length === 32) return had.key;
+      if (had) mend(had.id);
+      else {
+        mkdirSync(HOME, { recursive: true, mode: 0o700 });
+        clear();
+        place(f);
+      }
+    } catch (e) {
+      if (e?.at) throw e; // one is there, and it isn't one to use
+      if (e?.code !== 'ENOENT') break;
+    }
   }
-  if (key.length !== 32) throw new Error(KEY_REFUSED);
-  return key;
+  throw new Error(KEY_UNMADE);
 };
 export const promptHash = (tool, input) =>
   createHmac('sha256', promptKey())
@@ -1328,6 +1363,12 @@ const TOOL_RE = new RegExp(
   `${PATH_START.replace('(?<=^|[', '(?<=^|[/')}(?:${TOOL_FOLDERS.map(quoteRe).join('|')})(?=/|$|${PATH_END})`,
   'g',
 );
+/**
+ * The only folders a label may stand for: letters, digits and . _ - @ + between slashes, from the root. Any other name (a
+ * space too) can change how the shell reads what holds it, which a label would not show: that folder is held back whole.
+ * Nor one that ends in @ or +: with what follows it, that can read as a pattern.
+ */
+const PLAIN_PLACE = /^(?:\/[A-Za-z0-9._@+-]+)+(?<![@+])$/;
 const LABEL_TEXT = /\[(beside|home|project|scratch)\]/g;
 /** Text that reads like a label, in any case: never in what the computer sends unless it put a label there itself. */
 const LABEL_LIKE = /\[(?:beside|home|project|scratch)\]/i;
@@ -1533,6 +1574,10 @@ function shownLine(l, s, where, typed = false, shell = null, labelled = true) {
         const end = at + m[0].length;
         const rest = pathFrom(end);
         if (spans.some((x) => at < x.e && end > x.s)) continue;
+        if (!PLAIN_PLACE.test(p)) {
+          add(at, end, 'held', { slash: true });
+          continue;
+        }
         // A tool read neither as a shell nor as a file (an MCP tool's input as JSON): how it reads a path is unknown,
         // so a folder in it is never a label, and the call is outside.
         if (!labelled) {
@@ -1631,10 +1676,11 @@ function shownLine(l, s, where, typed = false, shell = null, labelled = true) {
     else if (x?.kind === 'label') {
       labels.add(x.label);
       text += `[${x.label}]`;
-    } else if (!x) {
+    } else {
+      const held = x ? '[id]' : m[0];
       why.add(m[1] ?? 'id');
-      marks.push([text.length, text.length + m[0].length]);
-      text += m[0];
+      marks.push([text.length, text.length + held.length]);
+      text += held;
     }
   }
   text += out.slice(from);
@@ -2170,7 +2216,7 @@ async function permission(input) {
   } catch (e) {
     // Nothing sent and nothing decided: the machine asks, as before. The session's start says why (keyWords); the notes
     // log keeps each prompt that stayed here, by its reason alone.
-    if (KEY_WORDS[e?.message])
+    if (KEY_WHYS.includes(e?.message))
       try {
         if (logWritable()) logNote({ prompt: 'not sent', why: e.message });
       } catch {}

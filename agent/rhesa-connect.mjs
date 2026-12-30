@@ -911,8 +911,8 @@ const PLUGIN_SOURCE = 'rhesa-app/rhesa-plugin';
  * The runner and its session hook as Rhesa publishes them (https://rhesa.app/agents.md pins the same sums, and a lens
  * holds the three equal): the plugin's copies are run only when they hash to these.
  */
-const RUNNER_SHA = '41ae7c8efb89e2985afe94755271d16f92ce0ac1537f95acd3f308d9e7b48fdd';
-const HOOK_SHA = '239ef327c251fbc37326d264c4f3e7cb69445719b66632bf9a878c40fd125ce4';
+const RUNNER_SHA = '40830395e1cbe3870e04f8af917a3c3a991adf66ba4e4b91562ff3cc72b6eaaa';
+const HOOK_SHA = 'dcd38be95b2b3c09ab00c248adb46b84c06df897977791eb74f91e67c15eba09';
 /**
  * Claude Code's CLI from the home folder, never the repo's: a project's own .claude settings can't steer which
  * marketplace it installs from or lists. Null when it failed; `missing` when there is no `claude` on PATH.

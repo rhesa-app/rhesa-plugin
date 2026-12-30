@@ -2804,8 +2804,15 @@ export function prepareWorktree(job, repoPath, run = spawnSync) {
   off = hooksOff(git(...HOOKS_NAMED));
   if (!off) return null;
   if (
-    git('fetch', '--quiet', '--no-tags', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`)
-      .status !== 0
+    // This repo only, never the checkout's submodules.
+    git(
+      'fetch',
+      '--quiet',
+      '--no-tags',
+      '--no-recurse-submodules',
+      'origin',
+      `+refs/heads/${base}:refs/remotes/origin/${base}`,
+    ).status !== 0
   )
     return null;
   const c = git('rev-parse', '--verify', '-q', `refs/remotes/origin/${base}^{commit}`);
@@ -3641,6 +3648,60 @@ export function sandboxLoosened(repo, wt, userSettings = userSettingsPath()) {
   }
   return false;
 }
+/**
+ * The names git reads in a repo's folder and acts on, there when a run starts or not: its settings, and what is left of
+ * a merge, a rebase, a pick, a bisect or a note half done, which a person's next command would go on from. Git's own
+ * locks aren't here: one left behind only stops a command, and says so.
+ */
+export const GIT_NAMES = [
+  'HEAD index packed-refs config config.worktree commondir hooks info modules shallow objects/info',
+  'refs/replace refs/tags refs/notes refs/stash refs/bisect refs/rewritten refs/remotes',
+  'logs/HEAD logs/refs/stash logs/refs/remotes',
+  'branches remotes rr-cache rebase-merge rebase-apply sequencer ORIG_HEAD FETCH_HEAD REBASE_HEAD REVERT_HEAD',
+  'CHERRY_PICK_HEAD SQUASH_MSG AUTO_MERGE MERGE_HEAD MERGE_MSG MERGE_MODE MERGE_RR MERGE_AUTOSTASH',
+  'NOTES_MERGE_REF NOTES_MERGE_PARTIAL NOTES_MERGE_WORKTREE BISECT_START BISECT_LOG BISECT_TERMS BISECT_NAMES',
+  'BISECT_RUN BISECT_HEAD BISECT_EXPECTED_REV BISECT_ANCESTORS_OK BISECT_FIRST_PARENT',
+].flatMap((l) => l.split(' '));
+/**
+ * Patterns for every name in a folder but these, there or not (Claude Code's have no "except"): each other length, and
+ * the first place a name of the same length differs. A list of what is there would miss the branches git keeps packed,
+ * and is too long in a repo with thousands. Only ASCII sets: a Mac's sandbox misreads others. So a name gets through
+ * that is as long as one of these and first differs from them by `]` or a character outside ASCII.
+ */
+export const allBut = (...names) => {
+  const any = (k) => '?'.repeat(k);
+  const sizes = new Set(names.map((n) => n.length));
+  const longest = Math.max(...sizes);
+  // A set of every other character, as ranges cut at both cases of each: a set here has no "not". Its `-` goes last,
+  // where every reader takes it as itself.
+  const others = (chars) => {
+    let sets = [' ,', '..', '0Z', '_~'].map((r) => [r.charCodeAt(0), r.charCodeAt(1)]);
+    for (const x of chars.flatMap((c) => [c.toLowerCase(), c.toUpperCase()]).map((c) => c.charCodeAt(0)))
+      sets = sets
+        .flatMap(([from, to]) =>
+          x < from || x > to
+            ? [[from, to]]
+            : [
+                [from, x - 1],
+                [x + 1, to],
+              ],
+        )
+        .filter(([from, to]) => from <= to);
+    return `[${sets.map(([from, to]) => `${String.fromCharCode(from)}-${String.fromCharCode(to)}`).join('')}${chars.includes('-') ? '' : '-'}]`;
+  };
+  const starts = new Set(names.flatMap((n) => [...n, ''].map((_, i) => n.slice(0, i))));
+  return [
+    ...Array.from({ length: longest }, (_, i) => i + 1)
+      .filter((k) => !sizes.has(k))
+      .map(any),
+    `${any(longest + 1)}*`,
+    ...[...starts].flatMap((at) => [
+      `${at}${others(names.filter((n) => n.length > at.length && n.startsWith(at)).map((n) => n[at.length]))}*`,
+      // The start of one name, as long as another.
+      ...(sizes.has(at.length) && !names.includes(at) ? [at] : []),
+    ]),
+  ];
+};
 export function runSettings(
   job,
   repoPath,
@@ -3692,14 +3753,27 @@ export function runSettings(
     const entries = ls(repo).filter((n) => n !== '.claude' && n !== '.git');
     const claudeDir = ls(join(repo, '.claude')).filter((n) => n !== 'worktrees');
     // Its own worktree's folder holds what git finds the repo through: those files are denied too (the review's High).
-    const ownGit = ['commondir', 'gitdir', 'config*'].map(
+    // A submodule's git folder there too, as in the checkout's own .git below.
+    const ownGit = ['commondir', 'gitdir', 'config*', 'modules', 'modules/**'].map(
       (f) => `${join(repo, '.git', 'worktrees', basename(wt))}/${f}`,
     );
-    // Its git: objects, its own worktree's folder and branch; every other entry of .git, other worktrees, other
-    // branches (here and as the remotes hold them), tags and the rest of refs denied.
+    // Its git: objects, its own worktree's folder and branch; every other entry of .git, worktree and ref denied.
     const name = basename(wt);
     const branch = `worktree-${name}`;
     const git = join(repo, '.git');
+    // The rules below name folders by path, so each must be the real one: never a `.git` file, or a link.
+    for (const f of [
+      '',
+      'objects',
+      'refs',
+      'refs/heads',
+      'logs',
+      'logs/refs',
+      'logs/refs/heads',
+      'worktrees',
+    ])
+      if (!(lstatSync(join(git, f), { throwIfNoEntry: false })?.isDirectory() ?? f.startsWith('logs')))
+        return null;
     const gitDeny = [
       ...ls(git)
         .filter((n) => !['objects', 'refs', 'logs', 'worktrees'].includes(n))
@@ -3708,34 +3782,23 @@ export function runSettings(
         .filter((n) => n !== name)
         .map((n) => `${git}/worktrees/${n}`),
       ...ls(join(git, 'refs'))
-        .filter((n) => n !== 'heads' && n !== 'remotes')
+        .filter((n) => n !== 'heads')
         .map((n) => `${git}/refs/${n}`),
-      ...ls(join(git, 'refs', 'heads'))
-        .filter((n) => n !== branch)
-        .map((n) => `${git}/refs/heads/${n}`),
-      ...ls(join(git, 'refs', 'remotes')).flatMap((r) =>
-        ls(join(git, 'refs', 'remotes', r))
-          .filter((n) => n !== branch)
-          .map((n) => `${git}/refs/remotes/${r}/${n}`),
-      ),
       // Named whether or not they exist yet: what git honours if a run makes it (the review's next High).
-      `${git}/commondir`,
-      `${git}/config.worktree`,
-      `${git}/objects/info`,
-      `${git}/shallow`,
-      `${git}/refs/replace`,
-      `${git}/refs/tags`,
-      `${git}/refs/notes`,
-      `${git}/refs/stash`,
-      `${git}/HEAD`,
-      `${git}/index`,
-      `${git}/packed-refs`,
-      `${git}/config`,
-      `${git}/hooks`,
-      `${git}/info`,
-      `${git}/modules`,
+      ...GIT_NAMES.map((n) => `${git}/${n}`),
     ];
     if ([...entries, ...claudeDir, ...gitDeny].some(glob) || gitDeny.length > 2000) return null;
+    // Every branch but its own, with the lock git writes beside it, and that branch's log; and any other name in the
+    // folders git looks a short name up in, where a new one would be read before a branch or a remote of that name.
+    // Git takes packed-refs' lock to drop a ref of its own; packed-refs itself stays refused.
+    const otherRefs = [
+      ['', ['objects', 'refs', 'logs', 'worktrees', 'packed-refs.lock']],
+      ['refs/', ['heads']],
+      ['refs/heads/', [branch, `${branch}.lock`]],
+      ['logs/', ['refs']],
+      ['logs/refs/', ['heads']],
+      ['logs/refs/heads/', [branch]],
+    ].flatMap(([at, but]) => allBut(...but).map((n) => `${git}/${at}${n}`));
     const top = [
       ...new Set([
         ...entries,
@@ -3760,7 +3823,7 @@ export function runSettings(
       `${repo}/.claude/settings*.json`,
       `${repo}/lefthook*`,
       `${repo}/.lefthook*`,
-      ...[...new Set(gitDeny)].flatMap(both),
+      ...[...new Set(gitDeny), ...otherRefs].flatMap(both),
       ...ownGit,
       `${wt}/.git`,
     ];
@@ -3854,6 +3917,10 @@ export function runSettings(
         XDG_CACHE_HOME: `${cache}/xdg`,
         YARN_CACHE_FOLDER: `${cache}/yarn`,
         PIP_CACHE_DIR: `${cache}/pip`,
+        // Remembered merge answers live in the checkout's .git, which it can't write: with them on, its commits would fail.
+        GIT_CONFIG_COUNT: '1',
+        GIT_CONFIG_KEY_0: 'rerere.enabled',
+        GIT_CONFIG_VALUE_0: 'false',
       },
       // The runner's own guard, run before every edit: refused anywhere but this worktree, its links resolved.
       hooks: {
@@ -5660,16 +5727,58 @@ export function restartJob(r, repo) {
     // The id Claude Code printed for this resume: the session is this run's by that, whatever it calls itself after.
     ...(next !== short ? { resumed: next } : {}),
     restartedAt: Date.now(),
-    restarts: { day: today, n: n + 1 },
+    // Which restart it was and the new session, so a runner after this one can still tell Rhesa (restarts).
+    restarts: { day: today, n: n + 1, id: r.id, ...(next !== short ? { session: next } : {}) },
     ...(settings && cache ? { cache } : {}),
   });
   return next;
 }
 
-/** Each restart Rhesa passed on: checked, logged here and in Rhesa, and resumed or refused (R-574). */
+/**
+ * Tells Rhesa what this computer did with a restart: refused and why (`why`), or resumed and as which session. Whether
+ * Rhesa answered: no network, or an error of its own, is no answer.
+ */
+async function tellRestart(r, { why, session }) {
+  const got = await api(`/v1/runner/restarts/${r?.id}`, {
+    method: 'POST',
+    body: JSON.stringify({
+      state: why ? 'refused' : 'done',
+      ...(why ? { reason: why } : {}),
+      ...(session ? { session } : {}),
+    }),
+  }).catch(() => null);
+  if (!got || got.status >= 500 || got.status === 429) return false;
+  // Rhesa holds the run as going again from here: its state is said anew, since it may have ended before this was told.
+  const rec = started()[r?.job];
+  if (!why && rec) last.delete(`${rec.path}|${rec.short}`);
+  return true;
+}
+/**
+ * Each restart Rhesa passed on, ten a look: checked, logged here and in Rhesa, and resumed or refused (R-574). Each leaves
+ * this runner's file once Rhesa answered, so one that ends, or can't reach Rhesa, before then loses none.
+ */
 async function restarts(list, pin, now) {
   const c = config();
-  for (const { restart: r, assertion } of list.slice(0, 10)) {
+  let left = list;
+  // An entry as it is from here on, behind the ones not looked at yet; gone where there is none.
+  const keepAs = (old, x) => {
+    left = [...left.filter((e) => e !== old), ...(x ? [x] : [])];
+    return restartsKeep(left);
+  };
+  restartsKeep(left);
+  for (const entry of list.slice(0, 10)) {
+    const { restart: r, assertion, begun } = entry;
+    // Never resumed again: only its answer is still to tell (`said`). Without one, the runner before this one ended while
+    // it resumed it or right after. Its record says it was resumed; if not, whether the run goes on isn't known, and
+    // nothing is said.
+    if (begun) {
+      const by = started()[r?.job]?.restarts;
+      const resumed = typeof r?.id === 'string' && by?.id === r.id;
+      const said = entry.said ?? (resumed ? { session: by.session } : null);
+      if (!said) log({ event: 'restart cut short', restart: r?.id, job: r?.job });
+      if (!said || (await tellRestart(r, said))) keepAs(entry);
+      continue;
+    }
     let why;
     try {
       why = c.paused
@@ -5689,6 +5798,7 @@ async function restarts(list, pin, now) {
     // A restart is a start: only with room, as a job.
     if (!why && holding(c) >= (c.max ?? 3)) why = 'full';
     let session = null;
+    let mark = entry;
     if (!why)
       try {
         log({
@@ -5699,6 +5809,9 @@ async function restarts(list, pin, now) {
           mode: r.mode,
           signed: !!assertion,
         });
+        // Marked before it is resumed, or it isn't.
+        mark = { restart: r, begun: true };
+        if (!keepAs(entry, mark)) throw Error('no note of it could be kept');
         const before = started()[r.job]?.short;
         session = restartJob(
           r,
@@ -5711,14 +5824,9 @@ async function restarts(list, pin, now) {
         why = printable(err.message ?? err).slice(0, 120);
       }
     log({ event: why ? 'restart refused' : 'restarted', restart: r?.id, job: r?.job, reason: why, session });
-    await api(`/v1/runner/restarts/${r?.id}`, {
-      method: 'POST',
-      body: JSON.stringify({
-        state: why ? 'refused' : 'done',
-        ...(why ? { reason: why } : {}),
-        ...(session ? { session } : {}),
-      }),
-    }).catch(() => {});
+    const done = { restart: r, begun: true, said: { why, session } };
+    keepAs(mark, done);
+    if (await tellRestart(r, done.said)) keepAs(done);
   }
 }
 
@@ -5908,8 +6016,32 @@ export function allowsSaid(repos) {
 
 /** What this computer last told Rhesa of itself with a look, for one that only takes the stops (`aside`). */
 let toldOf = '';
-/** Restarts that came with such a look: for the next whole one, since the run may be the one being pushed. */
-const restartsLater = [];
+/**
+ * Restarts that came with such a look, kept in this runner's folder for the next whole one, since the run may be the one
+ * being pushed. Rhesa hands each over once, so a runner that ends meanwhile must not lose them. Checked in full then.
+ */
+const LATER = join(HOME, 'restarts-later.json');
+const restartsLater = () => {
+  try {
+    const l = JSON.parse(readFileSync(LATER, 'utf8'));
+    return Array.isArray(l) ? l.filter((x) => x && typeof x === 'object') : [];
+  } catch {
+    return [];
+  }
+};
+/** Keeps those still to answer; the file goes with the last. Whether it could. */
+const restartsKeep = (list) => {
+  try {
+    if (!list.length) rmSync(LATER, { force: true });
+    else {
+      writeFileSync(`${LATER}.tmp`, JSON.stringify(list), { mode: 0o600 });
+      renameSync(`${LATER}.tmp`, LATER);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+};
 /** One look for jobs: each is checked, logged here and in Rhesa, and started or refused. `stopsOnly`: no job is asked for. */
 export async function once(now = Date.now(), wait = 25, stopsOnly = false) {
   let pin = kept();
@@ -5946,8 +6078,14 @@ export async function once(now = Date.now(), wait = 25, stopsOnly = false) {
   const jobs = Array.isArray(got?.jobs) ? got.jobs : [];
   const done = [];
   if (Array.isArray(got?.stops) && got.stops.length) await stops(got.stops, pin, now);
-  if (Array.isArray(got?.restarts)) restartsLater.push(...got.restarts);
-  if (!stopsOnly && restartsLater.length) await restarts(restartsLater.splice(0), pin, now);
+  // `begun` is this runner's own mark (restarts), never taken from Rhesa.
+  const handed = (Array.isArray(got?.restarts) ? got.restarts : []).map((x) => ({
+    restart: x?.restart,
+    assertion: x?.assertion,
+  }));
+  const again = [...restartsLater(), ...handed];
+  if (!stopsOnly) await restarts(again, pin, now);
+  else if (handed.length) restartsKeep(again);
   // Pauses before jobs, room or not: pausing is the safe way. One Rhesa didn't take is handed over again; the next look
   // waits a little first (`untold`), so a Mac that can't answer doesn't ask in a tight loop.
   if (Array.isArray(got?.pauses) && got.pauses.length && !(await pauses(got.pauses))) untold = true;
@@ -6587,36 +6725,55 @@ export function openPull(jobId, rec, title, run = spawnSync, disk = rec?.push?.w
     rec.agent === 'codex'
       ? `${words}\n\n---\nWritten by Codex in a run Rhesa started on this computer; committed, pushed and opened as a draft by Rhesa's runner.`
       : `${words}\n\n---\nWritten by the coding agent of a run Rhesa started on this computer; pushed and opened by Rhesa's runner.`;
-  const pr = run(
-    GH,
-    [
-      'pr',
-      'create',
-      '--repo',
-      `${remote[1]}/${remote[2]}`,
-      '--head',
-      branch,
-      '--base',
-      p.base,
-      '--title',
-      title,
-      '--body',
-      body,
-      // A Codex run's is a draft (the lead's decision, 19 Dec 2026): nothing is merged, and a person marks it ready.
-      ...(rec.agent === 'codex' ? ['--draft'] : []),
-    ],
-    { cwd: homedir(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 120_000 },
-  );
+  const gh = { cwd: homedir(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 60_000 };
+  // One open already: a runner that ended after it opened it, before it noted so. This branch's, from this repo itself, to this base.
+  const there = (() => {
+    const slug = `${remote[1]}/${remote[2]}`;
+    const fields = 'number,url,headRefName,baseRefName,isCrossRepository';
+    const l = run(
+      GH,
+      ['pr', 'list', '--repo', slug, '--head', branch, '--state', 'open', '--json', fields],
+      gh,
+    );
+    try {
+      return JSON.parse(String(l.stdout)).find(
+        (x) =>
+          x?.isCrossRepository === false &&
+          x.headRefName === branch &&
+          x.baseRefName === p.base &&
+          String(x.url).toLowerCase() === `https://github.com/${slug}/pull/${x.number}`.toLowerCase(),
+      )?.url;
+    } catch {
+      return undefined;
+    }
+  })();
+  const pr = there
+    ? { status: 0, stdout: there }
+    : run(
+        GH,
+        [
+          'pr',
+          'create',
+          '--repo',
+          `${remote[1]}/${remote[2]}`,
+          '--head',
+          branch,
+          '--base',
+          p.base,
+          '--title',
+          title,
+          '--body',
+          body,
+          // A Codex run's is a draft (the lead's decision, 19 Dec 2026): nothing is merged, and a person marks it ready.
+          ...(rec.agent === 'codex' ? ['--draft'] : []),
+        ],
+        { cwd: homedir(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 120_000 },
+      );
   const at = /https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/pull\/(\d{1,9})/.exec(String(pr.stdout ?? ''));
   if (pr.status !== 0 || !at) return { why: 'pull request' };
   if (rec.agent !== 'codex') return { pr: Number(at[1]), url: at[0], tip };
   // A Codex run's: whether GitHub holds it as a draft, as GitHub says, for What went out.
-  const draft = run(GH, ['pr', 'view', at[0], '--json', 'isDraft', '--jq', '.isDraft'], {
-    cwd: homedir(),
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'ignore'],
-    timeout: 60_000,
-  });
+  const draft = run(GH, ['pr', 'view', at[0], '--json', 'isDraft', '--jq', '.isDraft'], gh);
   const said = draft.status === 0 ? String(draft.stdout ?? '').trim() : '';
   return {
     pr: Number(at[1]),
@@ -6831,27 +6988,32 @@ export function gitlinksMoved(git, from, tip) {
   }
   return false;
 }
+/** Tells Rhesa of the pull request a run's record names, unless it was. Whether that is over (tellOpened). */
+async function tellPull(jobId, rec) {
+  if (rec.prTold) return true;
+  const ok = await tellOpened(jobId, {
+    url: rec.prUrl,
+    ...(typeof rec.draft === 'boolean' ? { draft: rec.draft } : {}),
+  });
+  if (ok) startedKeep(jobId, { prTold: true });
+  return ok;
+}
 /**
  * After a strong run's clean end: once per end, its title from Rhesa, then openPull, and Rhesa hears how it went. A
- * Codex run's changes are committed first (commitRun). Whether Rhesa took what happened.
+ * Codex run's changes are committed first (commitRun). Whether that is over (tellOpened).
  */
 async function pushAndOpen(jobId) {
   const rec = started()[jobId];
   // A run stopped here is never pushed, however it ended after (resumed by hand, say): the Stop was the person's word.
-  if (!rec?.push || rec.pushing || rec.stoppedAt) return false;
+  // One it opened before that is still told (tellPull).
+  if (!rec?.push || rec.pushing) return false;
+  if (rec.stoppedAt) return rec.pr ? tellPull(jobId, rec) : false;
   // Its pull request opened already: nothing goes again unless the run was continued since (its branch may have moved;
   // openPull then checks it did, and that its pull request is still open). R-618 was pushed again an hour after its
   // pull request opened, recreating the branch the founder had deleted (22 Dec 2026).
   // Rhesa not having taken it yet, it is told again, from the record alone: nothing is pushed for that.
-  if (rec.pr && !(typeof rec.restartedAt === 'number' && rec.restartedAt > (rec.openedAt ?? 0))) {
-    if (rec.prTold) return true;
-    const ok = await tellOpened(jobId, {
-      url: rec.prUrl,
-      ...(typeof rec.draft === 'boolean' ? { draft: rec.draft } : {}),
-    });
-    if (ok) startedKeep(jobId, { prTold: true });
-    return ok;
-  }
+  if (rec.pr && !(typeof rec.restartedAt === 'number' && rec.restartedAt > (rec.openedAt ?? 0)))
+    return tellPull(jobId, rec);
   startedKeep(jobId, { pushing: true });
   try {
     const t = await (await api(`/v1/runner/jobs/${encodeURIComponent(jobId)}/title`, {}))
@@ -6901,6 +7063,8 @@ async function pushAndOpen(jobId) {
         pr: out.pr,
         prUrl: out.url,
         openedAt: Date.now(),
+        prTold: false,
+        refusals: 0,
         ...(out.tip ? { pushed: out.tip } : {}),
         ...(typeof out.draft === 'boolean' ? { draft: out.draft } : {}),
       });
@@ -6987,6 +7151,14 @@ export async function report(now = Date.now()) {
       if (job && state === 'done') await pushAndOpen(job).catch(() => {});
     }
   }
+  // A Claude Code run's pull request Rhesa wasn't told of, stopped since or not: again each minute, until it is over
+  // (tellOpened) or its record goes. (A Codex run's end is told again as long: reportOne.)
+  for (const [id, r] of Object.entries(started())) {
+    if (!r?.pr || r.prTold !== false || r.pushing || r.agent === 'codex') continue;
+    if (now - (last.get(`pull|${id}`) ?? 0) < 60_000) continue;
+    last.set(`pull|${id}`, now);
+    await tellPull(id, r);
+  }
   await reportCodex(now);
 }
 
@@ -7001,14 +7173,27 @@ const codexRuns = () =>
   );
 /** Codex runs going now, counted with Claude Code's sessions against this computer's room. */
 export const codexGoing = () => codexRuns().filter(([, r]) => codexState(r) === 'working').length;
-/** Tells Rhesa what this computer did with a run once it ended (runner.ts /opened): whether Rhesa took it. */
-const tellOpened = async (jobId, body) =>
-  !!(
-    await api(`/v1/runner/jobs/${encodeURIComponent(jobId)}/opened`, {
-      method: 'POST',
-      body: JSON.stringify(body),
-    }).catch(() => null)
-  )?.ok;
+/** How often Rhesa may refuse a run's end (404 or 409) before that is taken as said for good. */
+const REFUSALS = 1000;
+/**
+ * Tells Rhesa what this computer did with a run once it ended (runner.ts /opened): whether that is over, since Rhesa took
+ * it or refused it for good. One refusal isn't that: 404 is also its answer while a person goes on with the run by hand,
+ * 409 for a pull request it can't tie yet. So after many, counted, not timed, since a computer asleep asks nothing. No
+ * answer, or an error of Rhesa's, is never a refusal: told again, however long that takes.
+ */
+async function tellOpened(jobId, body) {
+  const r = await api(`/v1/runner/jobs/${encodeURIComponent(jobId)}/opened`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  }).catch(() => null);
+  if (r?.ok) return true;
+  if (r?.status !== 404 && r?.status !== 409) return false;
+  const refusals = (started()[jobId]?.refusals ?? 0) + 1;
+  startedKeep(jobId, { refusals });
+  if (refusals < REFUSALS) return false;
+  log({ event: 'run’s end refused by Rhesa', job: jobId, status: r.status });
+  return true;
+}
 /**
  * Why a Codex run that didn't end cleanly ended, for its line: its limit, an error exit, or gone with no exit code. A
  * person's Stop says itself on its line already (null), unless there is more to say (alsoSaid).
@@ -7025,7 +7210,8 @@ const endedWhy = (rec, state) =>
  * Codex runs' state to Rhesa when it changes, from this computer's own record (codexState), with the run's folder and
  * branch; one past its limit is stopped here first. One that ended cleanly is committed and, where it may go, pushed with
  * a draft pull request (pushAndOpen); any other end is told with why. A run is told for good, and followed no more,
- * only once Rhesa took what happened; until then the next look does it again, finding its own commit where it made one.
+ * only once Rhesa took what happened or refused it for good (tellOpened); until then the next look does it again,
+ * finding its own commit where it made one.
  * Then its worktree goes, unless it holds changes nobody committed.
  */
 let turns = 0;
