@@ -46,6 +46,7 @@ import { homedir, hostname, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
+import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 
 // Each setting under either name, Rhesa's or Merle's as it was until 28 Nov 2026: one set both ways that disagrees stops
 // here, before anything is read, so a harness's MERLE_* never loses to a RHESA_* left in the shell.
@@ -5120,16 +5121,6 @@ export function startCodex(
     const gitFiles = codexGitSum(repo.path, made.wt);
     const gitConfig = gitConfigSum(repo.path);
     const began = Date.now();
-    const child = launch('/bin/sh', ['-c', '"$0" "$@"; echo $? > "$RHESA_EXIT"', ...argv], {
-      cwd: made.wt,
-      detached: true,
-      stdio: ['ignore', out, out],
-      env: { ...codexEnv(), RHESA_EXIT: exit },
-    });
-    closeSync(out);
-    const pid = child?.pid;
-    if (typeof pid !== 'number') throw refuse('Codex didn’t start');
-    child.unref?.();
     const kept = {
       ...rec,
       push: {
@@ -5142,14 +5133,14 @@ export function startCodex(
         base: job.base,
       },
     };
-    // Its record whole at once, before anything is asked or waited for: should this runner end while it waits, the next one finds
-    // the run by it (`starting`, pickUp), and a Stop and its limit reach it.
+    // Its record whole before Codex starts: should this runner end from here on, the next one finds the run by it
+    // (`starting`, pickUp), and a Stop and its limit reach it once its process is in it too.
     const whole = {
       ...kept,
-      short: pid.toString(16).padStart(4, '0').slice(-12),
-      pid,
+      short: randomBytes(4).toString('hex'),
+      pid: null,
       began: null,
-      until: Date.now() + CODEX_MS,
+      until: began + CODEX_MS,
       exit,
       // Codex's own settings as they were, and a copy of them (codexSnapshot): changed by the run, they're put back and
       // nothing is committed or pushed.
@@ -5158,6 +5149,28 @@ export function startCodex(
       boot: bootOf(),
       starting: { name, at: began },
     };
+    try {
+      startedKeep(job.id, whole);
+    } catch {
+      throw refuse('couldn’t keep a record of it on this computer');
+    }
+    // Nothing started: nothing for the next look to find.
+    const never = () => {
+      startedKeep(job.id, { starting: null, told: true });
+      return refuse('Codex didn’t start');
+    };
+    const child = launch('/bin/sh', ['-c', '"$0" "$@"; echo $? > "$RHESA_EXIT"', ...argv], {
+      cwd: made.wt,
+      detached: true,
+      stdio: ['ignore', out, out],
+      env: { ...codexEnv(), RHESA_EXIT: exit },
+    });
+    closeSync(out);
+    const pid = child?.pid;
+    if (typeof pid !== 'number') throw never();
+    child.unref?.();
+    whole.pid = pid;
+    whole.short = pid.toString(16).padStart(4, '0').slice(-12);
     const halt = (event, why, going) => {
       const halted = haltCodex(job.id, whole, event, why, going, { run });
       return Object.assign(Error(halted.reason), { halted });
@@ -5287,7 +5300,7 @@ const bootOf = () => {
  * that can't be told. Only `own` is ever signalled.
  */
 const groupLeft = (rec) => {
-  if (!(rec?.pid > 1)) return null;
+  if (!(rec?.pid > 1) || rec.gone) return null;
   try {
     process.kill(-rec.pid, 0);
   } catch {
@@ -5341,7 +5354,7 @@ const workingIn = (wt) => {
 function haltCodex(jobId, rec, event, why, going, { run = spawnSync, group = 'own', settings } = {}) {
   const ended = (group === 'own' ? killTree(rec.pid, run) : !group) && !workingIn(rec.push.wt);
   log({ event, job: jobId, ended });
-  const halted = { reason: ended ? why : going, also: alsoSaid(rec, settings?.() ?? null, ended) };
+  const halted = { reason: ended ? why : going, also: alsoSaid(rec, settings?.() ?? null, ended, false) };
   try {
     startedKeep(jobId, { ...rec, starting: null, halted });
   } catch {}
@@ -5893,32 +5906,37 @@ export function allowsSaid(repos) {
     .join(',');
 }
 
-/** One look for jobs: each is checked, logged here and in Rhesa, and started or refused. */
-export async function once(now = Date.now(), wait = 25) {
+/** What this computer last told Rhesa of itself with a look, for one that only takes the stops (`aside`). */
+let toldOf = '';
+/** Restarts that came with such a look: for the next whole one, since the run may be the one being pushed. */
+const restartsLater = [];
+/** One look for jobs: each is checked, logged here and in Rhesa, and started or refused. `stopsOnly`: no job is asked for. */
+export async function once(now = Date.now(), wait = 25, stopsOnly = false) {
   let pin = kept();
   if (!pin) throw Error(`${Here} isn’t paired. Pair it: ${me()} pair`);
   const c = config();
-  // Only as many as there's room for: the rest stay queued on Rhesa, never dropped. Paused or full, it asks for none,
-  // and still takes the stops waiting for it: stopping is the safe direction. A pairing with no passkey asks for none.
-  const going = holding(c) + codexGoing();
-  const room = c.paused || !takesJobs(pin) ? 0 : Math.max(Math.min((c.max ?? 3) - going, 10), 0);
-  // Why it asks for none, so Rhesa can say so on the runs waiting for it: paused here, or full (how many hold it).
-  const why = c.paused ? 'paused' : takesJobs(pin) && room === 0 ? `full:${Math.min(going, 99)}` : '';
-  // Which products this Mac allows, so Rhesa offers its one key only for those (docs/loop.md). Ids only, no folders.
-  const products = [...new Set(c.repos.map((r) => r.product))].join(',');
+  let room = 0;
+  if (!stopsOnly || !toldOf) {
+    // Only as many as there's room for: the rest stay queued on Rhesa, never dropped. Paused or full, it asks for none,
+    // and still takes the stops waiting for it: stopping is the safe direction. A pairing with no passkey asks for none.
+    const going = holding(c) + codexGoing();
+    room = c.paused || !takesJobs(pin) ? 0 : Math.max(Math.min((c.max ?? 3) - going, 10), 0);
+    // Why it asks for none, so Rhesa can say so on the runs waiting for it: paused here, or full (how many hold it).
+    const why = c.paused ? 'paused' : takesJobs(pin) && room === 0 ? `full:${Math.min(going, 99)}` : '';
+    // Which products this Mac allows, so Rhesa offers its one key only for those (docs/loop.md). Ids only, no folders.
+    const products = [...new Set(c.repos.map((r) => r.product))].join(',');
+    toldOf = `&v=${PROTOCOL}&products=${encodeURIComponent(products)}&codex=${encodeURIComponent(
+      Object.entries(codexStates(c))
+        .map(([p, s]) => `${p}:${s}`)
+        .join(','),
+    )}${SELF ? `&runner=${SELF}` : ''}&room=${why}&allows=${encodeURIComponent(allowsSaid(c.repos))}`;
+  }
   const got = await (
-    await api(
-      `/v1/runner/jobs?wait=${wait}&limit=${room}&v=${PROTOCOL}&products=${encodeURIComponent(products)}&codex=${encodeURIComponent(
-        Object.entries(codexStates(c))
-          .map(([p, s]) => `${p}:${s}`)
-          .join(','),
-      )}${SELF ? `&runner=${SELF}` : ''}&room=${why}&allows=${encodeURIComponent(allowsSaid(c.repos))}`,
-      {
-        // Its wait and a full minute more: Rhesa marks a stop or a job delivered before it answers, so a look given up
-        // too soon could lose one. A reply lost on the way (the connection or the Worker gone) still can, as before.
-        signal: AbortSignal.timeout((wait + 60) * 1000),
-      },
-    )
+    await api(`/v1/runner/jobs?wait=${wait}&limit=${stopsOnly ? 0 : room}${toldOf}`, {
+      // Its wait and a full minute more: Rhesa marks a stop or a job delivered before it answers, so a look given up
+      // too soon could lose one. A reply lost on the way (the connection or the Worker gone) still can, as before.
+      signal: AbortSignal.timeout((wait + 60) * 1000),
+    })
   ).json();
   // Stopped here and Rhesa not told yet (it was down at the time): told with each look until it hears.
   await tellOff().catch(() => false);
@@ -5928,7 +5946,8 @@ export async function once(now = Date.now(), wait = 25) {
   const jobs = Array.isArray(got?.jobs) ? got.jobs : [];
   const done = [];
   if (Array.isArray(got?.stops) && got.stops.length) await stops(got.stops, pin, now);
-  if (Array.isArray(got?.restarts) && got.restarts.length) await restarts(got.restarts, pin, now);
+  if (Array.isArray(got?.restarts)) restartsLater.push(...got.restarts);
+  if (!stopsOnly && restartsLater.length) await restarts(restartsLater.splice(0), pin, now);
   // Pauses before jobs, room or not: pausing is the safe way. One Rhesa didn't take is handed over again; the next look
   // waits a little first (`untold`), so a Mac that can't answer doesn't ask in a tight loop.
   if (Array.isArray(got?.pauses) && got.pauses.length && !(await pauses(got.pauses))) untold = true;
@@ -6859,13 +6878,13 @@ async function pushAndOpen(jobId) {
         rec.agent !== 'codex'
           ? null
           : taken?.why
-            ? filterFirst(now, taken)
-            : commitRun(now, printable(title), spawnSync, taken?.copy ?? null);
+            ? await aside('filterFirst', now, { why: taken.why })
+            : await aside('commitRun', now, printable(title), undefined, taken?.copy ?? null);
       if (made?.branch) startedKeep(jobId, { committed: true });
       out = made?.why
         ? { why: made.why }
-        : openPull(jobId, started()[jobId] ?? now, printable(title), spawnSync, taken?.copy);
-      if (made?.branch && out.why) out = attributesToo(now, made.branch, out);
+        : await aside('openPull', jobId, started()[jobId] ?? now, printable(title), undefined, taken?.copy);
+      if (made?.branch && out.why) out = await aside('attributesToo', now, made.branch, out);
     } finally {
       taken?.clear?.();
     }
@@ -6977,7 +6996,9 @@ const goneMs = () => (TESTING && Number(process.env.RHESA_GONE_MS)) || 30_000;
 const lookMs = () => (TESTING && process.env.RHESA_LOOK_MS ? Number(process.env.RHESA_LOOK_MS) : 10_000);
 /** Codex runs this computer started and still follows: going, or ended and not yet told to Rhesa. */
 const codexRuns = () =>
-  Object.entries(started()).filter(([, r]) => r?.agent === 'codex' && typeof r.pid === 'number' && !r.told);
+  Object.entries(started()).filter(
+    ([, r]) => r?.agent === 'codex' && (typeof r.pid === 'number' || !!r.starting) && !r.told,
+  );
 /** Codex runs going now, counted with Claude Code's sessions against this computer's room. */
 export const codexGoing = () => codexRuns().filter(([, r]) => codexState(r) === 'working').length;
 /** Tells Rhesa what this computer did with a run once it ended (runner.ts /opened): whether Rhesa took it. */
@@ -7008,6 +7029,35 @@ const endedWhy = (rec, state) =>
  * Then its worktree goes, unless it holds changes nobody committed.
  */
 let turns = 0;
+/** How often the stops waiting are taken while a run's folder is read, committed or pushed. */
+const asideMs = () => (TESTING && Number(process.env.RHESA_ASIDE_MS)) || 5_000;
+/** What may take minutes, on files and git alone: it reads a run's record as given, and writes none. */
+const ASIDE = { alsoSaid, attributesToo, commitRun, filterFirst, openPull };
+/**
+ * One of those in a thread of its own, so a Stop for another run never waits for it (R-638): the stops are taken
+ * meanwhile, and nothing is started. A file newer than this runner (refreshInstalled) isn't run beside it: then here.
+ */
+async function aside(what, ...args) {
+  const w = new Worker(fileURLToPath(import.meta.url), {
+    workerData: { aside: what, args, self: SELF },
+    execArgv: [],
+  });
+  let over = false;
+  const done = new Promise((ok, no) => {
+    w.once('message', ok);
+    w.once('error', no);
+    w.once('exit', () => no(Error('the look ended early')));
+  }).finally(() => {
+    over = true;
+  });
+  done.catch(() => {});
+  while (!over) {
+    await Promise.race([done.catch(() => {}), sleep(asideMs())]);
+    if (!over) await once(Date.now(), 0, true).catch(() => {});
+  }
+  const got = await done;
+  return got.other ? ASIDE[what](...args) : got.said;
+}
 async function reportCodex(now = Date.now()) {
   let began = 0;
   // Those going first (a state and a limit, quick), then the ended ones, the one looked at longest ago before the rest.
@@ -7042,10 +7092,17 @@ async function reportOne(job, was, now) {
   if (codexState(was, now) === 'working' && now > (was.until ?? Number.POSITIVE_INFINITY))
     stopCodex(job, was, true);
   const at = started()[job] ?? was;
-  if (at.stoppedAt && Date.now() - at.stoppedAt > goneMs() / 3 && groupLeft(at) === 'own')
-    try {
-      process.kill(-at.pid, 'SIGKILL');
-    } catch {}
+  // Killed once, and never signalled after its group was seen gone (`gone`): its id may be another's by the next look.
+  if (at.stoppedAt && !at.gone) {
+    const group = groupLeft(at);
+    if (!group) startedKeep(job, { gone: true });
+    else if (group === 'own' && !at.killed && Date.now() - at.stoppedAt > goneMs() / 3) {
+      try {
+        process.kill(-at.pid, 'SIGKILL');
+      } catch {}
+      startedKeep(job, { killed: true });
+    }
+  }
   if (at.starting && !(await pickUp(job, at, now))) return;
   const rec = started()[job] ?? at;
   const state = codexState(rec, now);
@@ -7069,7 +7126,7 @@ async function reportOne(job, was, now) {
   }
   if (state === 'working') return;
   // Stopped: its folder is looked at once nothing of it goes on, since a process may take the signal late, or not at
-  // all. What outlasts that is said (`maybe codex settings`).
+  // all. What outlasts that is said (`still going`).
   let ended = true;
   if (state === 'stopped') {
     const on = () => groupLeft(rec) || (!!rec.push?.wt && existsSync(rec.push.wt) && workingIn(rec.push.wt));
@@ -7080,10 +7137,10 @@ async function reportOne(job, was, now) {
   let told;
   // Codex's own settings changed by the run, however it ended: put back as they were, and nothing committed.
   const settings = codexSettingsBack(job, rec);
-  if (settings) told = await tellOpened(job, { why: alsoSaid(rec, settings, ended) });
+  if (settings) told = await tellOpened(job, { why: await aside('alsoSaid', rec, settings, ended) });
   else if (state === 'done') told = await pushAndOpen(job);
   else {
-    const why = alsoSaid(rec, endedWhy(rec, state), ended);
+    const why = await aside('alsoSaid', rec, endedWhy(rec, state), ended);
     told = why ? await tellOpened(job, { why }) : true;
   }
   if (!told) return;
@@ -7393,6 +7450,8 @@ const crlfText = (b) => b.includes('\r\n') && !b.includes(0) && !/\r(?!\n)/.test
 const HELD_FILTER = 'git filter';
 const LEFT_CODEX = 'left codex settings';
 const MAYBE_CODEX = 'maybe codex settings';
+/** After why a run ended, where something of it may go on. */
+const GOING = 'still going';
 /** Whether a `.codex` holds anything: a file or a link of that name does. */
 const holds = (at, e) => {
   if (!e.isDirectory()) return true;
@@ -7555,13 +7614,14 @@ function filterSaid(rec, run, sure) {
  * git-crypt`): what it changed is in its folder however it ended, with nothing committed, and the next Codex or commit
  * there is the person's. Null with none of them.
  */
-function alsoSaid(rec, why, ended = true) {
+function alsoSaid(rec, why, ended = true, going = !ended) {
   const at = rec?.push?.wt;
-  if (typeof at !== 'string' || !(isLink(at) || existsSync(at))) return why;
+  if (typeof at !== 'string' || !(isLink(at) || existsSync(at)))
+    return going ? `${why ?? 'stopped'}, ${GOING}` : why;
   const filter = filterSaid(rec, spawnSync, true);
   // One still going may leave them yet.
   const left = codexLeft(at) ?? (ended ? null : MAYBE_CODEX);
-  const also = [left, filter === 'git moved' ? HELD_FILTER : filter].filter(Boolean);
+  const also = [going ? GOING : null, left, filter === 'git moved' ? HELD_FILTER : filter].filter(Boolean);
   return also.length ? [why ?? 'stopped', ...also].join(', ') : why;
 }
 
@@ -8352,7 +8412,9 @@ export function newCopyWaiting({
   // A list it couldn't read is busy ('unreadable'): never an exit on a guess that nothing runs.
   busy = () => {
     const seen = sessionsSeen(config());
-    return seen === null ? 'unreadable' : seen.some((x) => x.state === 'working' || x.state === 'blocked');
+    return seen === null
+      ? 'unreadable'
+      : seen.some((x) => x.state === 'working' || (x.state === 'blocked' && liveListing(x)));
   },
   // The service as installed: only one that leaves the runs it started alone when it exits (AbandonProcessGroup,
   // KillMode=process) is started again here. An older install's starts again at its next login instead.
@@ -8888,7 +8950,11 @@ async function unpair() {
   );
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url))
+if (!isMainThread && workerData?.aside)
+  parentPort.postMessage(
+    workerData.self === SELF ? { said: ASIDE[workerData.aside](...workerData.args) } : { other: true },
+  );
+else if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url))
   main(process.argv.slice(2)).catch((err) => {
     console.error(String(err.message ?? err));
     process.exit(1);
