@@ -185,6 +185,18 @@ const openOf = () => toolOf('open', '/usr/bin/open');
 const launchctlOf = () => toolOf('launchctl', '/bin/launchctl');
 /** macOS's own script runner: a stock Mac's one way to call clonefile(2) on a folder (cloneRun). */
 const osascriptOf = () => toolOf('osascript', '/usr/bin/osascript');
+/** This computer's name as its person knows it, as agent setup says it (rhesa-connect.mjs machineOf). */
+const machineOf = () => {
+  const own =
+    process.platform === 'darwin'
+      ? spawnSync(toolOf('scutil', '/usr/sbin/scutil'), ['--get', 'ComputerName'], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: 5000,
+        })
+      : null;
+  return ((own?.status === 0 && own.stdout.trim()) || hostname()).slice(0, 80);
+};
 const systemdRunOf = () => toolOf('systemd-run', 'systemd-run');
 const lsregisterOf = () =>
   toolOf(
@@ -2178,7 +2190,7 @@ export async function pair(
   const start = await (
     await api('/v1/runner/pair', {
       method: 'POST',
-      body: JSON.stringify({ name: hostname().slice(0, 80), v: 8, ...(want ? { passkey: true } : {}) }),
+      body: JSON.stringify({ name: machineOf(), v: 8, ...(want ? { passkey: true } : {}) }),
     })
   ).json();
   if (!start.code) throw Error('Rhesa didn’t give a pairing code.');
@@ -5130,43 +5142,48 @@ export function startCodex(
         base: job.base,
       },
     };
-    // Stopped as it starts, its process group and all. Its folder stays, as tidyCodex leaves every Mac run's: a process
-    // that left the tree may still be writing there. What to look for in it goes with the reason (`also`, once).
-    const halt = (event, why, going) => {
-      const ended = killTree(pid, run);
-      log({ event, job: job.id, ended });
-      return Object.assign(Error(ended ? why : going), { also: alsoSaid(kept, null, ended) });
+    // Its record whole at once, before anything is asked or waited for: should this runner end while it waits, the next one finds
+    // the run by it (`starting`, pickUp), and a Stop and its limit reach it.
+    const whole = {
+      ...kept,
+      short: pid.toString(16).padStart(4, '0').slice(-12),
+      pid,
+      began: null,
+      until: Date.now() + CODEX_MS,
+      exit,
+      // Codex's own settings as they were, and a copy of them (codexSnapshot): changed by the run, they're put back and
+      // nothing is committed or pushed.
+      codexSum,
+      codexSnap: snapped ? snap : null,
+      boot: bootOf(),
+      starting: { name, at: began },
     };
-    // A Mac: the run's own record must say it applied this very profile before it does anything (the tripwire, 38);
-    // else it is stopped, its process group and all, and nothing of it is committed.
-    const recordMs = (TESTING && Number(process.env.RHESA_WALL_RECORD_MS)) || 120_000;
-    if (name && !wallApplied(name, made.wt, began, began + recordMs, codexHome(), () => existsSync(exit))) {
-      throw halt('codex wall not applied', CODEX_NOT.applied, CODEX_NOT.going);
-    }
+    const halt = (event, why, going) => {
+      const halted = haltCodex(job.id, whole, event, why, going, { run });
+      return Object.assign(Error(halted.reason), { halted });
+    };
+    const keep = (rec) => {
+      try {
+        startedKeep(job.id, rec);
+      } catch {
+        throw halt('codex record not kept', CODEX_NOT.record, CODEX_NOT.recordGoing);
+      }
+    };
+    keep(whole);
+    const start = startOf(pid, run);
+    whole.began = start;
+    keep({ began: start });
     // Without it neither Stop nor its limit could reach the run (codexAlive), so it doesn't go on. One that ended already
     // is told by its exit.
-    const start = startOf(pid, run);
     if (!start && !existsSync(exit))
       throw halt('codex start not read', CODEX_NOT.began, CODEX_NOT.beganGoing);
-    const short = pid.toString(16).padStart(4, '0').slice(-12);
-    try {
-      startedKeep(job.id, {
-        ...kept,
-        short,
-        pid,
-        began: start,
-        until: Date.now() + CODEX_MS,
-        exit,
-        // Codex's own settings as they were, and a copy of them (codexSnapshot): changed by the run, they're put back and
-        // nothing is committed or pushed.
-        codexSum,
-        codexSnap: snapped ? snap : null,
-      });
-    } catch {
-      throw halt('codex record not kept', CODEX_NOT.record, CODEX_NOT.recordGoing);
-    }
+    // A Mac: the run's own record must say it applied this very profile before it does anything (the tripwire, 38);
+    // else it is stopped, its process group and all, and nothing of it is committed.
+    if (name && !wallApplied(name, made.wt, began, began + recordMs(), codexHome(), () => existsSync(exit)))
+      throw halt('codex wall not applied', CODEX_NOT.applied, CODEX_NOT.going);
+    keep({ starting: null });
     said.codex = true;
-    return short;
+    return whole.short;
   }
 }
 
@@ -5246,6 +5263,133 @@ const CODEX_NOT = {
   record: 'couldn’t keep a record of it on this computer, so it was stopped',
   recordGoing: 'couldn’t keep a record of it on this computer, and not all of it could be stopped',
 };
+
+/** How long a run may take to say its wall is on, from its launch. */
+const recordMs = () => (TESTING && Number(process.env.RHESA_WALL_RECORD_MS)) || 120_000;
+/** This boot of the computer, by its own id for it: a process id means nothing across two. Null where it isn't said. */
+const bootOf = () => {
+  try {
+    if (process.platform === 'linux')
+      return readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() || null;
+    const out = spawnSync('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 5000,
+    });
+    return (out.status === 0 && out.stdout.trim()) || null;
+  } catch {
+    return null;
+  }
+};
+/**
+ * The process group this record's run started: `own` where its leader is the same process, or has gone in this same boot
+ * (an id isn't given again while a group has it); null where none is left, or it is someone else's by now; `unsure` where
+ * that can't be told. Only `own` is ever signalled.
+ */
+const groupLeft = (rec) => {
+  if (!(rec?.pid > 1)) return null;
+  try {
+    process.kill(-rec.pid, 0);
+  } catch {
+    return null; // none, or (EPERM on a Mac) only ones that ended and are still listed
+  }
+  const now = startOf(rec.pid);
+  if (now && rec.began) return now === rec.began ? 'own' : null;
+  try {
+    process.kill(rec.pid, 0);
+    return 'unsure'; // a leader whose start can't be read
+  } catch {}
+  const boot = bootOf();
+  return !boot || !rec.boot ? 'unsure' : boot === rec.boot ? 'own' : null;
+};
+/**
+ * Whether any process works in a run's folder now: how one that left the run's group is found. It may be the person's
+ * own shell, so it is never signalled, only said. Yes where this can't be asked. One that also left the folder is missed.
+ */
+const workingIn = (wt) => {
+  const at = realish(wt);
+  const here = (d) => d === at || d.startsWith(at + sep);
+  if (process.platform === 'linux')
+    try {
+      return readdirSync('/proc').some((p) => {
+        if (!/^\d+$/.test(p)) return false;
+        try {
+          return here(readlinkSync(`/proc/${p}/cwd`));
+        } catch {
+          return false; // gone meanwhile, or another account's
+        }
+      });
+    } catch {
+      return true;
+    }
+  const out = spawnSync(
+    '/usr/sbin/lsof',
+    ['-w', '-n', '-P', '-a', '-u', String(process.getuid()), '-d', 'cwd', '-Fn'],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 10_000, maxBuffer: 16 * 1024 * 1024 },
+  );
+  const dirs = String(out.stdout ?? '')
+    .split('\n')
+    .filter((l) => l.startsWith('n'));
+  // This process has a folder too: none listed is no answer.
+  return out.error || !dirs.length ? true : dirs.some((l) => here(l.slice(1)));
+};
+/**
+ * Stops a Codex run as it starts, its process group and all. Its folder stays, as tidyCodex leaves every Mac run's: a
+ * process that left the group may still be writing there. Why, and what to look for in its folder (`also`), kept in its
+ * record until Rhesa took both (tellHalt): it is never committed or pushed.
+ */
+function haltCodex(jobId, rec, event, why, going, { run = spawnSync, group = 'own', settings } = {}) {
+  const ended = (group === 'own' ? killTree(rec.pid, run) : !group) && !workingIn(rec.push.wt);
+  log({ event, job: jobId, ended });
+  const halted = { reason: ended ? why : going, also: alsoSaid(rec, settings?.() ?? null, ended) };
+  try {
+    startedKeep(jobId, { ...rec, starting: null, halted });
+  } catch {}
+  return halted;
+}
+/** Tells Rhesa of a run stopped as it started: its state, then what it left. Whether it took both. */
+async function tellHalt(jobId, { reason, also }) {
+  const state = await api(`/v1/runner/jobs/${encodeURIComponent(jobId)}/state`, {
+    method: 'POST',
+    body: JSON.stringify({ state: 'failed', reason }),
+  }).catch(() => null);
+  // 404: it has its state already, from a look whose answer got lost, or a person let it go.
+  if (!state?.ok && state?.status !== 404) return false;
+  if (also && !(await tellOpened(jobId, { why: also }))) return false;
+  try {
+    startedKeep(jobId, { told: true });
+  } catch {}
+  return true;
+}
+/**
+ * A run whose runner ended while it waited for it to start: its wall looked for again, then told as started and followed
+ * as any other; stopped where its wall still isn't confirmed in time. Whether it is one to follow now.
+ */
+async function pickUp(jobId, rec, now) {
+  const { name, at } = rec.starting;
+  // Ended before it had read when Codex began: which process that is now can't be told.
+  const unknown = !rec.began && !existsSync(rec.exit);
+  if (unknown || (name && !rec.stoppedAt && !wallApplied(name, rec.push.wt, at, now))) {
+    if (codexAlive(rec) && now < at + recordMs()) return false;
+    const [event, why, going] = unknown
+      ? ['codex start not read', CODEX_NOT.began, CODEX_NOT.beganGoing]
+      : ['codex wall not applied', CODEX_NOT.applied, CODEX_NOT.going];
+    const halted = haltCodex(jobId, rec, event, why, going, {
+      // Its process id may be another's by now: signalled only while the group is the run's.
+      group: groupLeft(rec),
+      settings: () => codexSettingsBack(jobId, rec),
+    });
+    await tellHalt(jobId, halted);
+    return false;
+  }
+  const r = await api(`/v1/runner/jobs/${encodeURIComponent(jobId)}/state`, {
+    method: 'POST',
+    body: JSON.stringify({ state: 'started', session: rec.short }),
+  }).catch(() => null);
+  if (!r?.ok && r?.status !== 404) return false;
+  startedKeep(jobId, { starting: null });
+  return true;
+}
 
 /**
  * A Codex run's state from this computer's own record: stopped here, ended with its exit code, going, or gone with no
@@ -5803,7 +5947,7 @@ export async function once(now = Date.now(), wait = 25) {
     let state = why ? 'refused' : 'started';
     let session = null;
     let reason = why;
-    let also = null;
+    let halted = null;
     if (!why && !confirmed(job, repo)) [state, reason] = ['refused', 'not confirmed on this Mac'];
     const now2 = state === 'started' ? stillOk(job) : null;
     if (now2?.why) [state, reason] = ['refused', now2.why];
@@ -5827,15 +5971,16 @@ export async function once(now = Date.now(), wait = 25) {
         else if (said.capped) reason = `capped:${said.capped}:${job.mode}`;
       } catch (err) {
         [state, reason] = ['failed', printable(err.message ?? err).slice(0, 120)];
-        also = err.also ?? null;
+        halted = err.halted ?? null;
       }
     log({ event: state, job: job?.id, hash, nonce: job?.nonce, ref: job?.ref, reason, session });
-    await api(`/v1/runner/jobs/${job?.id}/state`, {
-      method: 'POST',
-      body: JSON.stringify({ state, ...(reason ? { reason } : {}), ...(session ? { session } : {}) }),
-    }).catch(() => {});
-    // A Codex run stopped as it started: what to look for in its folder, once Rhesa has its state.
-    if (also) await tellOpened(job.id, { why: also });
+    // A Codex run stopped as it started: with what to look for in its folder, and again at each look until Rhesa has it.
+    if (halted) await tellHalt(job.id, halted);
+    else
+      await api(`/v1/runner/jobs/${job?.id}/state`, {
+        method: 'POST',
+        body: JSON.stringify({ state, ...(reason ? { reason } : {}), ...(session ? { session } : {}) }),
+      }).catch(() => {});
     done.push({ id: job?.id, state, reason, session });
   }
   return done;
@@ -6720,6 +6865,7 @@ async function pushAndOpen(jobId) {
       out = made?.why
         ? { why: made.why }
         : openPull(jobId, started()[jobId] ?? now, printable(title), spawnSync, taken?.copy);
+      if (made?.branch && out.why) out = attributesToo(now, made.branch, out);
     } finally {
       taken?.clear?.();
     }
@@ -6825,6 +6971,10 @@ export async function report(now = Date.now()) {
   await reportCodex(now);
 }
 
+/** How long a stopped run may take to be gone before that is said of it. */
+const goneMs = () => (TESTING && Number(process.env.RHESA_GONE_MS)) || 30_000;
+/** How long the ended runs may be looked at before the stops waiting go first. */
+const lookMs = () => (TESTING && process.env.RHESA_LOOK_MS ? Number(process.env.RHESA_LOOK_MS) : 10_000);
 /** Codex runs this computer started and still follows: going, or ended and not yet told to Rhesa. */
 const codexRuns = () =>
   Object.entries(started()).filter(([, r]) => r?.agent === 'codex' && typeof r.pid === 'number' && !r.told);
@@ -6857,8 +7007,21 @@ const endedWhy = (rec, state) =>
  * only once Rhesa took what happened; until then the next look does it again, finding its own commit where it made one.
  * Then its worktree goes, unless it holds changes nobody committed.
  */
+let turns = 0;
 async function reportCodex(now = Date.now()) {
-  for (const [job, was] of codexRuns())
+  let began = 0;
+  // Those going first (a state and a limit, quick), then the ended ones, the one looked at longest ago before the rest.
+  const turn = ([job, r]) => (codexState(r, now) === 'working' ? -1 : (last.get(`turn|${job}`) ?? 0));
+  const runs = codexRuns()
+    .map((e) => [turn(e), ...e])
+    .sort((a, b) => a[0] - b[0]);
+  for (const [at, job, was] of runs) {
+    // A Stop waits for this to end: after a long look the rest wait for the next round, and the stops go first.
+    if (at >= 0) {
+      if (began && Date.now() - began > lookMs()) return;
+      began ||= Date.now();
+    }
+    last.set(`turn|${job}`, ++turns);
     try {
       await reportOne(job, was, now);
     } catch {
@@ -6867,12 +7030,25 @@ async function reportCodex(now = Date.now()) {
       last.set(`untold|${job}`, true);
       log({ event: 'a codex run’s end couldn’t be told', job });
     }
+  }
 }
 async function reportOne(job, was, now) {
-  let state = codexState(was, now);
-  if (state === 'working' && now > (was.until ?? Number.POSITIVE_INFINITY) && stopCodex(job, was, true))
-    state = 'stopped';
-  const rec = started()[job] ?? was;
+  if (was.halted) {
+    if (codexAlive(was)) killTree(was.pid);
+    await tellHalt(job, was.halted);
+    return;
+  }
+  // Its limit, and the end of one that ignores a stop, before anything is told: Rhesa may be out of reach for hours.
+  if (codexState(was, now) === 'working' && now > (was.until ?? Number.POSITIVE_INFINITY))
+    stopCodex(job, was, true);
+  const at = started()[job] ?? was;
+  if (at.stoppedAt && Date.now() - at.stoppedAt > goneMs() / 3 && groupLeft(at) === 'own')
+    try {
+      process.kill(-at.pid, 'SIGKILL');
+    } catch {}
+  if (at.starting && !(await pickUp(job, at, now))) return;
+  const rec = started()[job] ?? at;
+  const state = codexState(rec, now);
   const folder = rec.push?.wt ? basename(rec.push.wt).slice(0, 120) : null;
   const key = `codex|${job}`;
   const seen = `${state}|${folder ?? ''}`;
@@ -6892,13 +7068,22 @@ async function reportOne(job, was, now) {
     else return;
   }
   if (state === 'working') return;
+  // Stopped: its folder is looked at once nothing of it goes on, since a process may take the signal late, or not at
+  // all. What outlasts that is said (`maybe codex settings`).
+  let ended = true;
+  if (state === 'stopped') {
+    const on = () => groupLeft(rec) || (!!rec.push?.wt && existsSync(rec.push.wt) && workingIn(rec.push.wt));
+    for (let i = 0; i < 20 && groupLeft(rec); i++) await sleep(100);
+    ended = !on();
+    if (!ended && Date.now() - rec.stoppedAt < goneMs()) return;
+  }
   let told;
   // Codex's own settings changed by the run, however it ended: put back as they were, and nothing committed.
   const settings = codexSettingsBack(job, rec);
-  if (settings) told = await tellOpened(job, { why: alsoSaid(rec, settings) });
+  if (settings) told = await tellOpened(job, { why: alsoSaid(rec, settings, ended) });
   else if (state === 'done') told = await pushAndOpen(job);
   else {
-    const why = alsoSaid(rec, endedWhy(rec, state));
+    const why = alsoSaid(rec, endedWhy(rec, state), ended);
     told = why ? await tellOpened(job, { why }) : true;
   }
   if (!told) return;
@@ -7221,7 +7406,7 @@ const holds = (at, e) => {
  */
 function codexLeft(root) {
   const { entries, ms } = readMax();
-  const until = Date.now() + ms;
+  const until = Date.now() + Math.min(ms, 10_000);
   let seen = 0;
   let sure = !isLink(root);
   let level = sure ? [''] : [];
@@ -7253,6 +7438,29 @@ const isLink = (f) => {
 const heldFilter = (v) => ({
   why: /^[a-z][a-z-]{0,28}$/.test(v) ? `${HELD_FILTER} ${v}` : HELD_FILTER,
 });
+
+/**
+ * A Codex run committed and then held, whatever for: a change to an attribute file in a repo with a filter is said beside
+ * it, since what is stored from there on may be plain. Config files say it already (openPull).
+ */
+function attributesToo(rec, branch, out) {
+  if (out.why.includes(HELD_FILTER)) return out;
+  const names = gitAfter(
+    gitDirOf(rec.path, rec.push.wt),
+    ['diff-tree', '-r', '-z', '--name-only', '--no-renames', rec.push.commit, `refs/heads/${branch}`],
+    {},
+    spawnSync,
+  );
+  if (
+    names.status === 0 &&
+    !String(names.stdout)
+      .split('\0')
+      .some((f) => attributesFile(posix.basename(f)))
+  )
+    return out;
+  const filter = filterSaid(rec, spawnSync, true);
+  return filter ? { ...out, why: `${out.why}, ${filter === 'git moved' ? HELD_FILTER : filter}` } : out;
+}
 
 /**
  * What says nothing of the run's files, or that git here isn't as it was: no filter is looked for. Nor over a submodule,
