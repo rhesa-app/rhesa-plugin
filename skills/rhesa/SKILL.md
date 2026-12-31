@@ -112,7 +112,7 @@ nobody can answer, stop and say what's missing.
      `node ${CLAUDE_SKILL_DIR}/init.mjs commit`, naming only the files it wrote. It brings its own message. A no, or no answer, changes nothing.
    - Neither: say what `notes` says, and show the line for them to place.
 
-   Then tell them: in Rhesa, open Settings → the product → More → **Deploys**, make a token, and save it as a secret named
+   Then tell them: in Rhesa, open Settings → the product → More → **Deploys**, make a deploy key, and save it as a secret named
    `MERLE_DEPLOY_TOKEN` where the deploy runs (the CI's secrets, or the shell that deploys). It goes nowhere else: never in
    a file, a commit or this chat. `merle` is Rhesa's old name: deploys already use it. Until it's set, the line says Rhesa didn't hear and the deploy carries on.
 
@@ -149,31 +149,31 @@ plan's `secrets`), and say Rhesa gives them its value. Never ask for the value.
 
 ## /rhesa connect
 
-Give this repo's agent the product's requests over MCP. The token never goes in the repo, and never through this chat.
+Give this repo's agent the product's requests over MCP. The key never goes in the repo, and never through this chat.
 
 1. **Add it.** From the top of the repo, run `node ${CLAUDE_SKILL_DIR}/connect.mjs`. It prints one word.
    - `connected`: it was already there. Go to step 2.
    - `added`: it used `RHESA_TOKEN` from the environment. Go to step 2.
-   - `needs-token`: tell the person: in Rhesa, open **Settings** → the product → **Coding agents** → **Make a token by hand**, and press
-     **Make a token**. Rhesa
-     shows it once, inside a `claude mcp add` line. Only for an agent that deploys to production itself, tick **This token
+   - `needs-token`: tell the person: in Rhesa, open **Settings** → the product → **Coding agents** → **Connect with a key**, and press
+     **Make a key**. Rhesa
+     shows it once, inside a `claude mcp add` line. Only for an agent that deploys to production itself, tick **This connection
      can also say a production deploy is live**; it gives the agent `report_deploy`. For any other agent, leave it. Paste that line into a separate terminal, in this folder. Don't paste
      it here or after a `!`, because everything in this chat is saved in the transcript. Say "done" when it's in. Stop here
      until they do, then run `connect.mjs` again.
 
-   **`claude mcp get` prints the token**, so never run it yourself, and never read `.claude.json` or print `RHESA_TOKEN`.
+   **`claude mcp get` prints the key**, so never run it yourself, and never read `.claude.json` or print `RHESA_TOKEN`.
 
-2. **Check.** Run `claude mcp list`, which hides the header. Then `git status --porcelain` must show no new file. The token
+2. **Check.** Run `claude mcp list`, which hides the header. Then `git status --porcelain` must show no new file. The key
    is in the person's own `~/.claude.json`, for this folder only, outside the repo.
 
 3. **Say what comes next**, in three short lines:
    - restart Claude Code, then ask "what are customers reporting?";
    - anyone can send a message, so reports can be made up: run the agent with package installs restricted and keep it asking
      before it runs commands;
-   - tokens are revoked in Settings, and a revoked one stops on its next call.
+   - connections are removed in Settings, and Rhesa refuses a removed one's next call.
 
-If the person pastes a token into this chat anyway, don't use it. Tell them it's now in the transcript, to revoke it in
-Settings and to make a new one.
+If the person pastes a key into this chat anyway, don't use it. Tell them it's now in the transcript, to remove that
+connection in Settings and to connect again with a new key.
 
 A shared `.mcp.json` is only for when the person asks for one. It holds `"Authorization": "Bearer ${RHESA_TOKEN}"` and never
 the value.
