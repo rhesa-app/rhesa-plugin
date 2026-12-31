@@ -3702,6 +3702,15 @@ export const allBut = (...names) => {
     ]),
   ];
 };
+/** Git settings as the environment gives them to every git a run starts. */
+const gitEnv = (set) =>
+  Object.fromEntries([
+    ['GIT_CONFIG_COUNT', String(Object.keys(set).length)],
+    ...Object.entries(set).flatMap(([k, v], i) => [
+      [`GIT_CONFIG_KEY_${i}`, k],
+      [`GIT_CONFIG_VALUE_${i}`, v],
+    ]),
+  ]);
 export function runSettings(
   job,
   repoPath,
@@ -3765,6 +3774,7 @@ export function runSettings(
     for (const f of [
       '',
       'objects',
+      'objects/pack',
       'refs',
       'refs/heads',
       'logs',
@@ -3772,8 +3782,18 @@ export function runSettings(
       'logs/refs/heads',
       'worktrees',
     ])
-      if (!(lstatSync(join(git, f), { throwIfNoEntry: false })?.isDirectory() ?? f.startsWith('logs')))
+      if (!(lstatSync(join(git, f), { throwIfNoEntry: false })?.isDirectory() ?? /^logs|pack$/.test(f))) {
+        if (!f) said.apart = true;
         return null;
+      }
+    // The packs hold most of the repo's history. Their whole folder: what a run fetches stays loose (its env below). A
+    // clone that fetches files as it needs them gets a pack for each: there only the ones it starts with.
+    const packs = ls(join(git, 'objects', 'pack'));
+    const packed = packs.some((n) => n.endsWith('.promisor'))
+      ? ['multi-pack-index', 'multi-pack-index.d', ...packs.filter((n) => n.startsWith('pack-'))].map(
+          (n) => `${git}/objects/pack/${n}`,
+        )
+      : [`${git}/objects/pack`];
     const gitDeny = [
       ...ls(git)
         .filter((n) => !['objects', 'refs', 'logs', 'worktrees'].includes(n))
@@ -3784,10 +3804,15 @@ export function runSettings(
       ...ls(join(git, 'refs'))
         .filter((n) => n !== 'heads')
         .map((n) => `${git}/refs/${n}`),
+      ...packed,
       // Named whether or not they exist yet: what git honours if a run makes it (the review's next High).
       ...GIT_NAMES.map((n) => `${git}/${n}`),
     ];
-    if ([...entries, ...claudeDir, ...gitDeny].some(glob) || gitDeny.length > 2000) return null;
+    if ([...entries, ...claudeDir, ...gitDeny].some(glob)) return null;
+    if (gitDeny.length > 2000) {
+      log({ event: 'too many files to name in a run’s settings', job: job.id, files: gitDeny.length });
+      return null;
+    }
     // Every branch but its own, with the lock git writes beside it, and that branch's log; and any other name in the
     // folders git looks a short name up in, where a new one would be read before a branch or a remote of that name.
     // Git takes packed-refs' lock to drop a ref of its own; packed-refs itself stays refused.
@@ -3798,6 +3823,8 @@ export function runSettings(
       ['logs/', ['refs']],
       ['logs/refs/', ['heads']],
       ['logs/refs/heads/', [branch]],
+      // Another run's worktree, made while this one goes.
+      ['worktrees/', [name]],
     ].flatMap(([at, but]) => allBut(...but).map((n) => `${git}/${at}${n}`));
     const top = [
       ...new Set([
@@ -3917,10 +3944,14 @@ export function runSettings(
         XDG_CACHE_HOME: `${cache}/xdg`,
         YARN_CACHE_FOLDER: `${cache}/yarn`,
         PIP_CACHE_DIR: `${cache}/pip`,
-        // Remembered merge answers live in the checkout's .git, which it can't write: with them on, its commits would fail.
-        GIT_CONFIG_COUNT: '1',
-        GIT_CONFIG_KEY_0: 'rerere.enabled',
-        GIT_CONFIG_VALUE_0: 'false',
+        // Remembered merge answers live in the checkout's .git, which it can't write: with them on, its commits would
+        // fail. Tidying and packing are the person's own git's, outside: here what is fetched stays loose.
+        ...gitEnv({
+          'rerere.enabled': 'false',
+          'gc.auto': '0',
+          'maintenance.auto': 'false',
+          'fetch.unpackLimit': '1000000000',
+        }),
       },
       // The runner's own guard, run before every edit: refused anywhere but this worktree, its links resolved.
       hooks: {
@@ -6077,15 +6108,34 @@ export async function once(now = Date.now(), wait = 25, stopsOnly = false) {
   if (got?.faceId && typeof got.faceId === 'object' && applyFaceId(got.faceId, pin, now)) pin = kept() ?? pin;
   const jobs = Array.isArray(got?.jobs) ? got.jobs : [];
   const done = [];
-  if (Array.isArray(got?.stops) && got.stops.length) await stops(got.stops, pin, now);
   // `begun` is this runner's own mark (restarts), never taken from Rhesa.
   const handed = (Array.isArray(got?.restarts) ? got.restarts : []).map((x) => ({
     restart: x?.restart,
     assertion: x?.assertion,
   }));
-  const again = [...restartsLater(), ...handed];
+  let again = [...restartsLater(), ...handed];
+  // Rhesa hands each over once: in this runner's folder before anything else, so none is lost if it ends meanwhile.
+  const noted = !handed.length || restartsKeep(again);
+  if (Array.isArray(got?.stops) && got.stops.length) await stops(got.stops, pin, now);
+  // An end told while this look waited (tellEnds) reaches Rhesa, and its work is pushed, before that run can start again.
+  await telling;
+  if (!stopsOnly && again.length && toPush.size) {
+    reporting = true;
+    try {
+      await tellSessions();
+      await pushEnded();
+    } catch (err) {
+      // Its work goes with the next report; a restart waits for none of it.
+      log({ event: 'an end couldn’t be told', reason: printable(err.message ?? err).slice(0, 120) });
+    } finally {
+      reporting = false;
+    }
+    // With any that a look for stops took during the push. Nothing leaves that list meanwhile, so an empty one is a file
+    // that couldn't be read: the ones in memory go on.
+    const later = noted ? restartsLater() : [];
+    if (later.length) again = later;
+  }
   if (!stopsOnly) await restarts(again, pin, now);
-  else if (handed.length) restartsKeep(again);
   // Pauses before jobs, room or not: pausing is the safe way. One Rhesa didn't take is handed over again; the next look
   // waits a little first (`untold`), so a Mac that can't answer doesn't ask in a tight loop.
   if (Array.isArray(got?.pauses) && got.pauses.length && !(await pauses(got.pauses))) untold = true;
@@ -6124,7 +6174,8 @@ export async function once(now = Date.now(), wait = 25, stopsOnly = false) {
         const said = {};
         session = startJob(job, now2.repo, said);
         // Why it asks more than its job did, for its line in Rhesa (core runs.ts): the allow-list, or its checks.
-        if (said.lowered) reason = `${said.unchecked ? 'unchecked' : 'lowered'}:default:${said.lowered}`;
+        if (said.lowered)
+          reason = `${said.unchecked ? 'unchecked' : said.apart ? 'apart' : 'lowered'}:default:${said.lowered}`;
         else if (said.capped) reason = `capped:${said.capped}:${job.mode}`;
       } catch (err) {
         [state, reason] = ['failed', printable(err.message ?? err).slice(0, 120)];
@@ -7014,6 +7065,13 @@ async function pushAndOpen(jobId) {
   // Rhesa not having taken it yet, it is told again, from the record alone: nothing is pushed for that.
   if (rec.pr && !(typeof rec.restartedAt === 'number' && rec.restartedAt > (rec.openedAt ?? 0)))
     return tellPull(jobId, rec);
+  // Its folder taken off the list since, or allowed for another product or repo: nothing goes unless it is put back.
+  if (
+    !config().repos.some(
+      (r) => r.path === rec.path && r.product === rec.product && r.remote === rec.push.remote,
+    )
+  )
+    return false;
   startedKeep(jobId, { pushing: true });
   try {
     const t = await (await api(`/v1/runner/jobs/${encodeURIComponent(jobId)}/title`, {}))
@@ -7084,8 +7142,48 @@ async function pushAndOpen(jobId) {
 }
 /** Sessions this runner started, as `claude agents --json` says: their state goes to Rhesa when it changes. */
 const last = new Map();
+/** Whether a whole report is under way, or the look between two of them (tellEnds): never both at once. */
+let reporting = false;
+let telling = null;
+/** Claude Code runs told as done whose work is still to go, or whose end Rhesa hasn't taken yet (pushEnded). */
+const toPush = new Set();
+/** Whether a Claude Code run was working at the last look, and when that was. */
+let working = false;
+let looked = 0;
 export async function report(now = Date.now()) {
+  await telling;
+  reporting = true;
+  try {
+    await tellSessions();
+    await pushEnded();
+    await tellAgain(now);
+    await reportCodex(now);
+  } finally {
+    reporting = false;
+  }
+}
+async function pushEnded() {
+  for (const job of toPush) {
+    const rec = started()[job];
+    // Nothing of it ever goes (no strong run, or stopped here): over.
+    if (!rec?.push || (rec.stoppedAt && !rec.pr)) {
+      toPush.delete(job);
+      continue;
+    }
+    // One that didn't go, or that Rhesa didn't take, again each minute. (A pull request not taken yet: tellAgain.)
+    if (Date.now() - (last.get(`push|${job}`) ?? 0) < 60_000) continue;
+    last.set(`push|${job}`, Date.now());
+    const told = await pushAndOpen(job).catch(() => false);
+    // Only a pull request this very try opened or updated: an earlier one says nothing of the work since.
+    const now = started()[job];
+    if (told || (now?.prTold === false && now.openedAt !== rec.openedAt)) toPush.delete(job);
+  }
+}
+/** Tells Rhesa each Claude Code run whose state changed, and notes the ones that are done for pushEnded. */
+async function tellSessions() {
   const c = config();
+  looked = Date.now();
+  let any = false;
   for (const repo of c.repos) {
     let list = [];
     try {
@@ -7101,6 +7199,7 @@ export async function report(now = Date.now()) {
       const ref = refOfListing(s, repo.path);
       if (!ref) continue;
       let state = ['working', 'blocked', 'done', 'failed', 'stopped'].includes(s.state) ? s.state : null;
+      any ||= state === 'working';
       // Where it works: once the session moved into a worktree of its own, that folder and its branch.
       const moved = typeof s.cwd === 'string' && s.cwd !== repo.path && existsSync(s.cwd);
       // Which job it is, from this Mac's own record of what it started: its short id, or the worktree its Start named
@@ -7129,6 +7228,8 @@ export async function report(now = Date.now()) {
         : s.state === 'blocked' && (s.status === 'waiting' || s.status === 'busy')
           ? s.status
           : '';
+      // Working again since it was told as done: its work goes at its real end, never half of it.
+      if (job && state && state !== 'done') toPush.delete(job);
       const now = `${state}|${waitingFor}|${folder ?? ''}|${branch ?? ''}|${sessionId ?? ''}`;
       if (!state || last.get(key) === now) continue;
       // Remembered only once Rhesa took it: a post that failed is sent again on the next look.
@@ -7148,9 +7249,15 @@ export async function report(now = Date.now()) {
       }).catch(() => null);
       if (r?.ok) last.set(key, now);
       // A strong run that ended cleanly: this computer pushes its branch and opens its pull request (openPull).
-      if (job && state === 'done') await pushAndOpen(job).catch(() => {});
+      if (job && state === 'done') {
+        toPush.add(job);
+        last.delete(`push|${job}`);
+      }
     }
   }
+  working = any;
+}
+async function tellAgain(now) {
   // A Claude Code run's pull request Rhesa wasn't told of, stopped since or not: again each minute, until it is over
   // (tellOpened) or its record goes. (A Codex run's end is told again as long: reportOne.)
   for (const [id, r] of Object.entries(started())) {
@@ -7159,7 +7266,53 @@ export async function report(now = Date.now()) {
     last.set(`pull|${id}`, now);
     await tellPull(id, r);
   }
-  await reportCodex(now);
+}
+
+/** Looks still to make after a turn ended: Claude Code may list the run as working for a moment more. */
+let looks = 0;
+let turnAt = 0;
+/** Whether a session's own turn ended since the last look, by the newest lines its hooks left on the spool. */
+function turnEnded() {
+  if (!working) return false;
+  let at = 0;
+  try {
+    for (const l of readFileSync(SPOOL_FILE, 'utf8').slice(-4096).split('\n'))
+      try {
+        const f = JSON.parse(l);
+        if (f.e === 'stop' && !f.agent && f.at > at) at = f.at;
+      } catch {}
+  } catch {}
+  if (at <= turnAt) return false;
+  turnAt = at;
+  return true;
+}
+/**
+ * Tells Rhesa a run ended while a look for jobs still waits (25 seconds) or the loop sleeps: its state only. What
+ * follows an end (the commit, the push, its pull request) stays with the next whole report, never beside a restart of
+ * that very run. The look itself is never cut short: a job it carries would be lost.
+ */
+async function tellEnds() {
+  for (const [job, r] of codexRuns())
+    if (!r.starting && !r.halted && (r.stoppedAt || existsSync(String(r.exit))))
+      await tellCodex(job, r, codexState(r));
+  if (turnEnded()) looks = 3;
+  if (looks > 0 || (working && Date.now() - looked > 10_000)) {
+    looks = Math.max(looks - 1, 0);
+    await tellSessions();
+  }
+}
+function lookForEnds() {
+  if (reporting || telling) return;
+  telling = tellEnds()
+    .catch(() => {})
+    .finally(() => {
+      telling = null;
+    });
+}
+/** Looks for such an end every second, on this computer's own files. Returns how to stop. */
+export function followEnds() {
+  const timer = setInterval(lookForEnds, 1000); // honesty: only when to look; its exit file or Claude Code's list says it ended
+  return () => clearInterval(timer);
 }
 
 /** How long a stopped run may take to be gone before that is said of it. */
@@ -7268,6 +7421,28 @@ async function reportCodex(now = Date.now()) {
     }
   }
 }
+/** Tells Rhesa a Codex run's state when it changed. Whether Rhesa has it. */
+async function tellCodex(job, rec, state) {
+  const folder = rec.push?.wt ? basename(rec.push.wt).slice(0, 120) : null;
+  const key = `codex|${job}`;
+  const seen = `${state}|${folder ?? ''}`;
+  if (last.get(key) !== seen) {
+    const r = await api('/v1/runner/sessions', {
+      method: 'POST',
+      body: JSON.stringify({
+        ref: rec.ref,
+        product: rec.product,
+        session: rec.short,
+        state,
+        job,
+        ...(folder ? { folder, branch: `worktree-${folder}` } : {}),
+      }),
+    }).catch(() => null);
+    if (!r?.ok) return false;
+    last.set(key, seen);
+  }
+  return true;
+}
 async function reportOne(job, was, now) {
   if (was.halted) {
     if (codexAlive(was)) killTree(was.pid);
@@ -7292,24 +7467,7 @@ async function reportOne(job, was, now) {
   if (at.starting && !(await pickUp(job, at, now))) return;
   const rec = started()[job] ?? at;
   const state = codexState(rec, now);
-  const folder = rec.push?.wt ? basename(rec.push.wt).slice(0, 120) : null;
-  const key = `codex|${job}`;
-  const seen = `${state}|${folder ?? ''}`;
-  if (last.get(key) !== seen) {
-    const r = await api('/v1/runner/sessions', {
-      method: 'POST',
-      body: JSON.stringify({
-        ref: rec.ref,
-        product: rec.product,
-        session: rec.short,
-        state,
-        job,
-        ...(folder ? { folder, branch: `worktree-${folder}` } : {}),
-      }),
-    }).catch(() => null);
-    if (r?.ok) last.set(key, seen);
-    else return;
-  }
+  if (!(await tellCodex(job, rec, state))) return;
   if (state === 'working') return;
   // Stopped: its folder is looked at once nothing of it goes on, since a process may take the signal late, or not at
   // all. What outlasts that is said (`still going`).
@@ -8370,6 +8528,7 @@ async function run() {
   sweepWallTries();
   sweepCopies();
   watchSpool();
+  followEnds();
   for (;;) {
     const wait = await tick();
     // A new copy installed (refreshInstalled) and nothing running: start again on it; the service brings it back.

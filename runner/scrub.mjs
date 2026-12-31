@@ -577,7 +577,10 @@ function scrubber(known = [], { remember = false, additions = true } = {}) {
         if (core.length < 4) continue;
         const secret = REPEATED.test(v);
         if ((secret || v === whole && named) && here.size < 50) here.add(core);
-        if (secret && remember && kept.size < 50) kept.add(core);
+        const signed = v.replace(/^[\s"'`([{<«‹“‘„‚.,:;?…]+/u, "").replace(/[\s"'`)\]}>»›”’.,:;!?…]+$/u, "");
+        const known2 = REPEATED.test(core) ? core : /^[\d-]+$/.test(core) ? "" : signed;
+        if (remember && REPEATED.test(known2) && !/^!*(?:#\d+|R-\d+)$/i.test(signed) && kept.size < 50)
+          kept.add(known2);
       }
     }
     for (const x of kept) here.add(x);
