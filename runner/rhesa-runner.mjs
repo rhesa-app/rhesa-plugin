@@ -186,6 +186,8 @@ const openOf = () => toolOf('open', '/usr/bin/open');
 const launchctlOf = () => toolOf('launchctl', '/bin/launchctl');
 /** macOS's own script runner: a stock Mac's one way to call clonefile(2) on a folder (cloneRun). */
 const osascriptOf = () => toolOf('osascript', '/usr/bin/osascript');
+/** The system's own copy, by its full path, never one PATH names. */
+const cpOf = () => (TESTING && process.env.RHESA_CP) || '/bin/cp';
 /** This computer's name as its person knows it, as agent setup says it (rhesa-connect.mjs machineOf). */
 const machineOf = () => {
   const own =
@@ -2795,12 +2797,17 @@ export function prepareWorktree(job, repoPath, run = spawnSync) {
   if (existsSync(wt)) return null;
   let off = [];
   const git = (...args) =>
-    run('git', [...NO_HOOKS, ...off, '-C', repo, ...args], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 60_000,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', RHESA_HOOKS: 'false' },
-    });
+    // No upkeep of git's own left going after: the copy of the repo's commits comes next (saveRepo).
+    run(
+      'git',
+      [...NO_HOOKS, ...off, '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', '-C', repo, ...args],
+      {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 60_000,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0', RHESA_HOOKS: 'false' },
+      },
+    );
   off = hooksOff(git(...HOOKS_NAMED));
   if (!off) return null;
   if (
@@ -3720,7 +3727,10 @@ export function runSettings(
   const repo = realOf(repoPath);
   const wt = made.wt;
   if (/[*?[\]{}()!\\]/.test(wt) || /\p{Cc}/u.test(wt)) return null;
-  if (linksOut(repo, made, userSettings)) return null;
+  if (linksOut(repo, made, userSettings)) {
+    said.why = 'a link leads out of its worktree';
+    return null;
+  }
   // Auto and skip permissions (R-220): nothing may ask, since a question stops a run nobody watches, so what would ask
   // is denied instead (a deny holds under both: tried on 2.1.332), and Bash is the mode's own call.
   if (STRONG.includes(job.mode)) {
@@ -3730,7 +3740,10 @@ export function runSettings(
     // wraps commands only, so a hook of the runner's own refuses an edit anywhere but the worktree (guardRefusal), and
     // the denies below hold for edits, commands and reads alike (#669's reviews): whole folders, never file by file. A
     // path a rule can't name exactly gives no rule, and the run asks for each command.
-    if (!sandboxWorks() || !sandboxSafe(CLAUDE, spawnSync, codexPlatform(), said)) return null;
+    if (!sandboxWorks() || !sandboxSafe(CLAUDE, spawnSync, codexPlatform(), said)) {
+      said.why = 'the sandbox check';
+      return null;
+    }
     const loose = sandboxLoosened(repo, wt, userSettings);
     if (loose) {
       log({ event: 'sandbox opened by settings', job: job.id, ...loose });
@@ -3995,11 +4008,19 @@ export function modeArgs(job, repoPath, said = {}) {
   const cache = STRONG.includes(job.mode) ? runCache() : null;
   let made = null;
   const settings = () => {
+    said.why = 'the case check';
     if (job.mode === 'plan' || !caseSafe()) return null;
+    said.why = 'its worktree couldn’t be made: the fetch or its branch failed';
     made = prepareWorktree(job, repoPath);
+    if (made) said.why = undefined;
     return runSettings(job, repoPath, { made, caseOk: true, cache, said });
   };
-  const s = settings();
+  let s = settings();
+  // No copy of the repo's commits, no strong run: it asks, and its line says why (never quietly without one).
+  if (s && STRONG.includes(job.mode) && !saveRepo(job, repoPath)) {
+    said.uncopied = true;
+    s = null;
+  }
   if (STRONG.includes(job.mode)) {
     if (s) {
       said.cache = cache;
@@ -4015,6 +4036,11 @@ export function modeArgs(job, repoPath, said = {}) {
   }
   return modeFlags(job, s, said);
 }
+/** Why a run asks more than its job did, as its line in Rhesa reads it (core runs.ts), or null: it doesn't. */
+const asksWhy = (said) =>
+  said.lowered
+    ? `${said.uncopied ? 'uncopied' : said.unchecked ? 'unchecked' : said.apart ? 'apart' : 'lowered'}:default:${said.lowered}`
+    : null;
 /**
  * The one place a run's mode becomes flags, for a start and a restart alike (#669 meets #677, the review's High):
  * Auto or skip permissions only with their settings (sandbox, denies, the guard); without, the run asks for each
@@ -4023,7 +4049,8 @@ export function modeArgs(job, repoPath, said = {}) {
 export function modeFlags(job, s, said = {}) {
   if (STRONG.includes(job.mode)) {
     if (!s) {
-      log({ event: 'mode lowered', job: job.id, from: job.mode, to: 'default' });
+      const why = said.uncopied ? 'no safety copy' : (said.why ?? 'its settings couldn’t be made');
+      log({ event: 'mode lowered', job: job.id, from: job.mode, to: 'default', why });
       said.lowered = job.mode;
       return ['--permission-mode', 'default'];
     }
@@ -4367,6 +4394,8 @@ export function wallArgs(o, platform = codexPlatform()) {
     '--tmpfs',
     o.home,
     ...(o.repo ? ['--tmpfs', o.repo] : []),
+    // This runner's own folder, with its safety copies of repos, where it isn't in the home folder.
+    ...(inside(o.runnerHome, o.home) ? [] : ['--tmpfs', o.runnerHome]),
     ...[...homeReadsOf(o.home), ...o.reads].flatMap(ro),
     ...HOME_SECRETS.flatMap((s) => ['--ro-bind-try', '/dev/null', join(o.home, s)]),
     '--bind',
@@ -5315,8 +5344,10 @@ export function killTree(pid, run = spawnSync) {
           .filter((n) => n > 0)
       : [];
   };
-  for (let round = 0; round < 5; round++) {
-    // A process just killed is still there for a moment.
+  // A process just killed is still there for a moment, and for longer on a busy computer: looked for until it is gone,
+  // five seconds at most.
+  const until = Date.now() + 5_000;
+  for (let round = 0; !round || Date.now() < until; round++) {
     if (round) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50); // honesty: no stage; a wait to look again
     unsaid = false;
     const all = [];
@@ -5663,7 +5694,7 @@ export function stopJob(jobId) {
  * going, in the run's own worktree; under the restart's mode with the worktree's rules (runSettings), and Rhesa's
  * template as its only words. Claude Code's own `--bg --resume` keeps the session's id.
  */
-export function restartJob(r, repo) {
+export function restartJob(r, repo, said = {}) {
   const rec = started()[r.job];
   const short = rec?.short;
   if (typeof short !== 'string' || !/^[0-9a-f]{4,12}$/.test(short)) throw Error('not started here');
@@ -5723,14 +5754,19 @@ export function restartJob(r, repo) {
   const commit = head.status === 0 ? String(head.stdout).trim() : '';
   // A strong run resumes with its own fresh cache and every setting a start has; none to give, it asks (modeFlags).
   const cache = STRONG.includes(rec.mode) ? runCache() : null;
-  const settings =
+  let settings =
     rec.mode === 'plan' || !caseSafe() || !/^[0-9a-f]{40,64}$/.test(commit)
       ? null
       : runSettings({ mode: rec.mode, repo: rec.repo ?? r.repo }, repo.path, {
           made: { wt: realOf(wt), commit },
           caseOk: true,
           cache,
+          said,
         });
+  if (settings && STRONG.includes(rec.mode) && !saveRepo({ id: r.job, ref: rec.ref }, repo.path)) {
+    said.uncopied = true;
+    settings = null;
+  }
   if (!settings) dropCache(cache);
   // Its old cache goes before it resumes, never after: a folder the run could still write is no place to start in.
   dropCache(rec.cache);
@@ -5743,7 +5779,7 @@ export function restartJob(r, repo) {
   if (!still?.isDirectory() || realOf(wt) !== own) throw Error('not in its own worktree');
   const out = spawnSync(
     CLAUDE,
-    ['--bg', '--resume', s.sessionId, ...modeFlags({ id: r.job, mode: rec.mode }, settings), r.text],
+    ['--bg', '--resume', s.sessionId, ...modeFlags({ id: r.job, mode: rec.mode }, settings, said), r.text],
     { cwd: own, encoding: 'utf8' },
   );
   if (out.status !== 0) throw Error(printable(out.stderr || 'claude didn’t resume').slice(0, 120));
@@ -5759,7 +5795,14 @@ export function restartJob(r, repo) {
     ...(next !== short ? { resumed: next } : {}),
     restartedAt: Date.now(),
     // Which restart it was and the new session, so a runner after this one can still tell Rhesa (restarts).
-    restarts: { day: today, n: n + 1, id: r.id, ...(next !== short ? { session: next } : {}) },
+    // And why it asks for each command, where it does.
+    restarts: {
+      day: today,
+      n: n + 1,
+      id: r.id,
+      ...(next !== short ? { session: next } : {}),
+      ...(asksWhy(said) ? { asks: asksWhy(said) } : {}),
+    },
     ...(settings && cache ? { cache } : {}),
   });
   return next;
@@ -5769,12 +5812,13 @@ export function restartJob(r, repo) {
  * Tells Rhesa what this computer did with a restart: refused and why (`why`), or resumed and as which session. Whether
  * Rhesa answered: no network, or an error of its own, is no answer.
  */
-async function tellRestart(r, { why, session }) {
+async function tellRestart(r, { why, session, asks }) {
   const got = await api(`/v1/runner/restarts/${r?.id}`, {
     method: 'POST',
     body: JSON.stringify({
       state: why ? 'refused' : 'done',
-      ...(why ? { reason: why } : {}),
+      // Resumed, but asking for each command: why, for its line.
+      ...(why || asks ? { reason: why || asks } : {}),
       ...(session ? { session } : {}),
     }),
   }).catch(() => null);
@@ -5805,7 +5849,7 @@ async function restarts(list, pin, now) {
     if (begun) {
       const by = started()[r?.job]?.restarts;
       const resumed = typeof r?.id === 'string' && by?.id === r.id;
-      const said = entry.said ?? (resumed ? { session: by.session } : null);
+      const said = entry.said ?? (resumed ? { session: by.session, asks: by.asks } : null);
       if (!said) log({ event: 'restart cut short', restart: r?.id, job: r?.job });
       if (!said || (await tellRestart(r, said))) keepAs(entry);
       continue;
@@ -5830,6 +5874,7 @@ async function restarts(list, pin, now) {
     if (!why && holding(c) >= (c.max ?? 3)) why = 'full';
     let session = null;
     let mark = entry;
+    const how = {};
     if (!why)
       try {
         log({
@@ -5847,6 +5892,7 @@ async function restarts(list, pin, now) {
         session = restartJob(
           r,
           c.repos.find((x) => x.product === r.product && x.remote === r.repo),
+          how,
         );
         // Told only when Claude Code said a new one: Rhesa moves the run's notes to the session under it, so a guess
         // (its old id kept where none was read) is never told as where it went on (the read's L-M 1).
@@ -5855,7 +5901,8 @@ async function restarts(list, pin, now) {
         why = printable(err.message ?? err).slice(0, 120);
       }
     log({ event: why ? 'restart refused' : 'restarted', restart: r?.id, job: r?.job, reason: why, session });
-    const done = { restart: r, begun: true, said: { why, session } };
+    const asks = why ? null : asksWhy(how);
+    const done = { restart: r, begun: true, said: { why, session, ...(asks ? { asks } : {}) } };
     keepAs(mark, done);
     if (await tellRestart(r, done.said)) keepAs(done);
   }
@@ -5954,8 +6001,8 @@ export const liveListing = (x) => x?.pid !== undefined || !!x?.status || !!x?.wa
  * whose process is gone (Claude Code stops an idle one after an hour) holds none: on the founder's Mac three such held
  * every place for ten hours and nothing new started (22 Dec 2026).
  */
-export const holding = (c) =>
-  sessionsOf(c).filter((s) => s.state === 'working' || (s.state === 'blocked' && liveListing(s))).length;
+const holdsPlace = (s) => s.state === 'working' || (s.state === 'blocked' && liveListing(s));
+export const holding = (c) => sessionsOf(c).filter(holdsPlace).length;
 
 /**
  * Checked again right before it starts, from the settings as they are now and the clock now: a pause, a repo taken
@@ -6174,9 +6221,8 @@ export async function once(now = Date.now(), wait = 25, stopsOnly = false) {
         const said = {};
         session = startJob(job, now2.repo, said);
         // Why it asks more than its job did, for its line in Rhesa (core runs.ts): the allow-list, or its checks.
-        if (said.lowered)
-          reason = `${said.unchecked ? 'unchecked' : said.apart ? 'apart' : 'lowered'}:default:${said.lowered}`;
-        else if (said.capped) reason = `capped:${said.capped}:${job.mode}`;
+        reason = asksWhy(said);
+        if (!reason && said.capped) reason = `capped:${said.capped}:${job.mode}`;
       } catch (err) {
         [state, reason] = ['failed', printable(err.message ?? err).slice(0, 120)];
         halted = err.halted ?? null;
@@ -6576,6 +6622,31 @@ function fetchRun(rec, remote, branch, run = spawnSync) {
   return fetched.status === 0 ? { git, own, key, url } : { why: 'fetch' };
 }
 /**
+ * The git step a run ended in the middle of, in its own worktree's git folder, as its line says it (core run-why.ts):
+ * any of git's names for one counts, whatever stands under it, the plainest first. A step that ended leaves none of
+ * them. Null: none there.
+ */
+const MID_STEP = {
+  'rebase-merge': 'rebase',
+  'rebase-apply/applying': 'patch',
+  'rebase-apply': 'rebase',
+  CHERRY_PICK_HEAD: 'cherry-pick',
+  REVERT_HEAD: 'revert',
+  sequencer: 'git step',
+  MERGE_HEAD: 'merge',
+  MERGE_AUTOSTASH: 'merge',
+  BISECT_LOG: 'bisect',
+  BISECT_START: 'bisect',
+};
+function midStep(gitDir) {
+  try {
+    const n = Object.keys(MID_STEP).find((x) => lstatSync(join(gitDir, x), { throwIfNoEntry: false }));
+    return n ? `mid ${MID_STEP[n]}` : null;
+  } catch {
+    return 'worktree';
+  }
+}
+/**
  * Pushes a strong run's own branch and opens its pull request, outside the sandbox, with this computer's own git and
  * gh sign-in, never the agent's (the lead's call on #669, 25 Nov 2026). Only `worktree-<name>`, to the product's own
  * remote as this computer's allow-list names it (never the repo's config), with fixed arguments, no hooks, no force;
@@ -6594,6 +6665,9 @@ export function openPull(jobId, rec, title, run = spawnSync, disk = rec?.push?.w
   // Never the base, and for a Codex run only the product's connected repo its signed job named (step 5).
   if (branch === p.base) return { why: 'branch' };
   if (rec.agent === 'codex' && rec.repo !== p.remote) return { why: 'remote' };
+  // First: the words of other reasons send the person to push it themselves.
+  const mid = midStep(join(realOf(rec.path), '.git', 'worktrees', basename(p.wt)));
+  if (mid) return { why: mid };
   // A Claude Code run's push rests on its Bash sandbox keeping the run out of this runner's folder: only where this
   // computer's probe saw that write refused (sandboxSafe). A Codex run rests on its own wall.
   if (rec.agent !== 'codex') {
@@ -7115,6 +7189,7 @@ async function pushAndOpen(jobId) {
       url: out.url,
       why: out.why,
     });
+    if (out.pr || out.why === 'nothing committed') savedDone(jobId);
     // Its branch as it went, and when: a later look pushes nothing unless the run was continued and moved it.
     if (out.pr)
       startedKeep(jobId, {
@@ -8225,6 +8300,371 @@ const cloneMs = () => (TESTING && Number(process.env.RHESA_CLONE_MS)) || 60_000;
 /** clonefile(2), its paths as arguments, never in the script. 9: CLONE_NOFOLLOW | CLONE_NOFOLLOW_ANY. */
 const CLONE = `ObjC.bindFunction('clonefile', ['int', ['char *', 'char *', 'unsigned int']]);
 function run(a) { if ($.clonefile(a[0], a[1], 9) !== 0) throw Error('no clone'); return 'cloned'; }`;
+/**
+ * A copy of a repo's commits, branches and tags, made as a strong run starts or goes on, in this runner's own folder:
+ * no run can write there, and only this computer's user can read it. The person brings one back by hand (bringBack); the
+ * runner never does. Each is on this list from before it is made, `whole` only once it is, and what clears them reads
+ * this list and nothing else.
+ */
+const SAVED = join(HOME, 'saved');
+const SAVED_LIST = join(HOME, 'saved.json');
+const SAVED_FOR = 7 * 24 * 3_600_000;
+/** The most a plain copy may take, where the disk can't clone. */
+const savedMax = () => (TESTING && Number(process.env.RHESA_SAVED_MAX)) || 300 * 1024 * 1024;
+/** The most all plain copies may take: ten of the largest, about a day of runs. A clone takes almost nothing. */
+const savedTotal = () => (TESTING && Number(process.env.RHESA_SAVED_TOTAL)) || 10 * savedMax();
+/** Only a missing list is an empty one: read as empty for anything else, the next write would drop every copy on it. */
+const savedAll = () => {
+  try {
+    const all = JSON.parse(readFileSync(SAVED_LIST, 'utf8'));
+    if (all && typeof all === 'object' && !Array.isArray(all)) return all;
+  } catch (err) {
+    if (err?.code === 'ENOENT') return {};
+  }
+  throw Error('the list of safety copies (saved.json) couldn’t be read, and was left as it is');
+};
+const savedKeep = (all) => {
+  const tmp = `${SAVED_LIST}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(all), { mode: 0o600 });
+  renameSync(tmp, SAVED_LIST);
+};
+/** One copy's folder, only ever by a name this runner gave it. */
+const savedAt = (id) => (/^R-\d{3,9}-[a-z0-9]{6,12}$/.test(id) ? join(SAVED, id) : null);
+/** Takes one away, its folder first, so a folder that couldn't go stays on the list. */
+const savedDrop = (id) => {
+  const at = savedAt(id);
+  if (at) rmSync(at, { recursive: true, force: true });
+  const all = savedAll();
+  delete all[id];
+  savedKeep(all);
+};
+/** Copies past their week, and one cut short an hour ago or more. */
+export function sweepSaved(now = Date.now()) {
+  let all;
+  try {
+    all = savedAll();
+  } catch (err) {
+    log({ event: 'no safety copy was cleared', reason: err.message });
+    return;
+  }
+  for (const [id, s] of Object.entries(all))
+    if (now - (s?.at ?? 0) > (s?.whole ? SAVED_FOR : 3_600_000))
+      try {
+        savedDrop(id);
+      } catch {
+        log({ event: 'a repo’s safety copy couldn’t be cleared', copy: id });
+      }
+}
+/** Its run is over and its work is on the remote, or it made none: this copy may go first when room is short. */
+const savedDone = (jobId) => {
+  try {
+    const all = savedAll();
+    const its = Object.keys(all).filter((id) => all[id]?.job === jobId && !all[id].done);
+    if (!its.length) return;
+    for (const id of its) all[id] = { ...all[id], done: true };
+    savedKeep(all);
+  } catch (err) {
+    // Its copy only stays longer: what the run made is told all the same.
+    log({ event: 'a safety copy wasn’t marked as done with', job: jobId, reason: printable(err.message) });
+  }
+};
+/**
+ * Which copies would go to make room for a plain one of `bytes`: the oldest finished ones, never one whose run's work
+ * isn't on the remote, nor another repo's newest whole one. Null: no room even so. They go only once the new one is
+ * known to be whole (saveRepo), and is then the newest of `repo`.
+ */
+const savedRoom = (bytes, repo) => {
+  const all = Object.entries(savedAll()).sort(([, a], [, b]) => a?.at - b?.at);
+  const newest = new Map(all.filter(([, s]) => s?.whole && s.repo !== repo).map(([id, s]) => [s.repo, id]));
+  const plain = all.filter(([, s]) => s?.bytes > 0);
+  let over = plain.reduce((n, [, s]) => n + s.bytes, bytes) - savedTotal();
+  const go = [];
+  for (const [id, s] of plain) {
+    if (over <= 0) break;
+    if (!s.done || newest.get(s.repo) === id) continue;
+    go.push(id);
+    over -= s.bytes;
+  }
+  return over > 0 ? null : go;
+};
+/** How many bytes a folder's files come to, or null for more than `max`. */
+const sizeOf = (at, max) => {
+  let left = max;
+  const stack = [at];
+  while (stack.length) {
+    const d = stack.pop();
+    for (const e of readdirSync(d, { withFileTypes: true })) {
+      if (e.isDirectory()) stack.push(join(d, e.name));
+      else left -= lstatSync(join(d, e.name)).size;
+      if (left < 0) return null;
+    }
+  }
+  return max - left;
+};
+/**
+ * A folder cloned in one call, which takes almost no disk, or copied up to the caps: { no }, why not, for the log only, or how many bytes a plain
+ * copy took (none for a clone).
+ */
+function copyWhole(from, to, repo) {
+  const mac = codexPlatform() === 'darwin';
+  const r = mac
+    ? spawnSync(osascriptOf(), ['-l', 'JavaScript', '-e', CLONE, from, to], {
+        env: { PATH: '/usr/bin:/bin' },
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: cloneMs(),
+      })
+    : spawnSync(cpOf(), ['-a', '--reflink=always', from, to], { stdio: 'ignore', timeout: cloneMs() });
+  if (r.status === 0 && (!mac || r.stdout.trim() === 'cloned')) return { bytes: 0, go: [] };
+  if (r.error?.code === 'ETIMEDOUT') throw Error(SLOW_COPY);
+  rmSync(to, { recursive: true, force: true });
+  const bytes = sizeOf(from, savedMax());
+  if (bytes === null) return { no: 'too large to copy' };
+  const go = savedRoom(bytes, repo);
+  if (!go) return { no: 'no room beside copies of work that isn’t pushed and each other repo’s newest copy' };
+  // Never node's own copy of a folder: one that goes meanwhile ends this whole process (tried on node 25.2).
+  const c = spawnSync(cpOf(), ['-RP', from, to], { stdio: 'ignore', timeout: cloneMs() });
+  if (c.error?.code === 'ETIMEDOUT') throw Error(SLOW_COPY);
+  if (c.status !== 0) throw Error('its files couldn’t be copied');
+  return { bytes, go };
+}
+/** The names a copy keeps: branches, tags and the newest stash, each with its commit. */
+const savedRefs = (git) => {
+  const r = gitAfter(git, [
+    'for-each-ref',
+    '--format=%(objectname) %(refname)',
+    'refs/heads',
+    'refs/tags',
+    'refs/stash',
+  ]);
+  if (r.status !== 0) throw Error('its branches couldn’t be read');
+  return r.stdout.split('\n').filter(Boolean);
+};
+/** Said where git was stopped for taking too long, so nobody reads it as damage. */
+const SLOW = 'checking its commits took too long';
+const SLOW_COPY = 'copying its files took too long';
+/**
+ * Whether every commit named, with all it holds, is there: what a remote has too is left out unless `all`. In a clone
+ * that fetches files as it goes, those it can fetch count as there (`--missing=allow-promisor` would let a lost commit
+ * by as well: git 2.50).
+ */
+const allThere = (git, refs, { all = false, env = {}, ms = 120_000 } = {}) => {
+  const r = gitAfter(
+    git,
+    // `--not --remotes` after `--stdin`, so it is only theirs, and never in it: git before 2.42 refuses that.
+    ['rev-list', '--objects', '--quiet', '--exclude-promisor-objects', '--stdin'].concat(
+      all ? [] : ['--not', '--remotes'],
+    ),
+    {
+      env: { GIT_NO_LAZY_FETCH: '1', ...env },
+      input: refs.map((l) => `${l.split(' ')[0]}\n`).join(''),
+      timeout: (TESTING && Number(process.env.RHESA_CHECK_MS)) || ms,
+    },
+  );
+  // Cut short is no answer: never read as commits that are gone.
+  if (r.error?.code === 'ETIMEDOUT') throw Error(SLOW);
+  return r.status === 0;
+};
+/** Makes one for a run about to start or go on. Its id, or null: that run asks for each command, and the log says why. */
+export function saveRepo(job, repoPath, now = Date.now()) {
+  const id = `${job.ref}-${now.toString(36)}`;
+  let listed = false;
+  try {
+    sweepSaved(now);
+    const at = savedAt(id);
+    if (!at) throw Error('no name for it');
+    const repo = realOf(repoPath);
+    const git = join(repo, '.git');
+    privateFolder(SAVED);
+    const before = savedAll();
+    // Never into a folder that is there: another copy's, or one nobody made here.
+    mkdirSync(at, { mode: 0o700 });
+    listed = true;
+    savedKeep({ ...before, [id]: { repo, ref: job.ref, job: job.id, at: now, whole: false } });
+    const own = join(realpathSync(at), 'objects');
+    const copied = () => {
+      // The names first: git writes a commit before the branch that names it, so the copy has each one's.
+      const refs = savedRefs(git);
+      const { no, bytes, go } = copyWhole(join(git, 'objects'), own, repo);
+      if (!no && !allThere(git, refs, { env: { GIT_OBJECT_DIRECTORY: own } })) throw Error('it wasn’t whole');
+      return { no, bytes, go, refs };
+    };
+    let c;
+    try {
+      c = copied();
+    } catch (err) {
+      // Too slow once is too slow twice, with this runner, and a Stop for another run, waiting on it.
+      if ([SLOW, SLOW_COPY].includes(err.message)) throw err;
+      // Git may have been tidying the repo meanwhile, its files moving under the copy: once more.
+      rmSync(own, { recursive: true, force: true });
+      c = copied();
+    }
+    const { no, bytes, go, refs } = c;
+    if (no) throw Error(no);
+    writeFileSync(join(at, 'refs'), `${refs.join('\n')}\n`, { mode: 0o600 });
+    const all = savedAll();
+    savedKeep({ ...all, [id]: { ...all[id], whole: true, bytes } });
+    // It stays from here on, whatever fails after: the older ones go next, and it may be the only one left.
+    listed = false;
+    // Whole, and on the list as that: only now do older ones make room, so the last good copy never goes for a bad one.
+    for (const old of go)
+      try {
+        savedDrop(old);
+      } catch {
+        log({ event: 'a repo’s safety copy couldn’t be cleared', copy: old });
+      }
+    log({ event: 'a safety copy of the repo’s commits was made', job: job.id, copy: id });
+    return id;
+  } catch (err) {
+    log({
+      event: 'no safety copy of the repo’s commits: the run asks for each command',
+      job: job.id,
+      reason: printable(err.message ?? err).slice(0, 120),
+    });
+    if (listed)
+      try {
+        savedDrop(id);
+      } catch {}
+    return null;
+  }
+}
+/** Whether two files hold the same bytes, read a piece at a time: a pack may be larger than one read takes (2 GiB). */
+const sameBytes = (a, b) => {
+  const fds = [];
+  try {
+    fds.push(openSync(a, 'r'));
+    fds.push(openSync(b, 'r'));
+    if (fstatSync(fds[0]).size !== fstatSync(fds[1]).size) return false;
+    const [x, y] = [Buffer.alloc(1 << 22), Buffer.alloc(1 << 22)];
+    const fill = (fd, buf) => {
+      let n = 0;
+      for (let got = 1; got && n < buf.length; n += got) got = readSync(fd, buf, n, buf.length - n, null);
+      return n;
+    };
+    for (;;) {
+      const n = fill(fds[0], x);
+      if (fill(fds[1], y) !== n || x.compare(y, 0, n, 0, n) !== 0) return false;
+      if (n < x.length) return true;
+    }
+  } finally {
+    for (const fd of fds) closeSync(fd);
+  }
+};
+/**
+ * Brings a copy's commits back into its repo, by the person's own command: files that are missing or differ, then every
+ * branch and tag under refs/rhesa-saved/<copy>/. Their own branches, tags and files stay as they are. How many names.
+ */
+export function bringBack(id) {
+  const s = savedAll()[id];
+  const at = savedAt(id);
+  if (!at || !s?.whole) throw Error(`No copy named ${printable(id)}. ${me()} saved lists them.`);
+  const git = join(s.repo, '.git');
+  const into = join(git, 'objects');
+  const real = (d) => lstatSync(d, { throwIfNoEntry: false })?.isDirectory();
+  if (!real(git) || !real(into)) throw Error(`${s.repo} isn’t a repo with its own .git folder now.`);
+  // A run could still write there, and put a link in the way as this writes.
+  // This repo's too, though its folder went off the list since.
+  const c = config();
+  const busy = sessionsSeen({ ...c, repos: [...c.repos.filter((x) => x.path !== s.repo), { path: s.repo }] });
+  if (!busy)
+    throw Error('Couldn’t read whether an agent is working on this machine, so nothing was changed.');
+  if (busy.some(holdsPlace) || codexGoing())
+    throw Error('An agent is still working on this machine. Wait for it or stop it, then try again.');
+  const from = join(at, 'objects');
+  const refs = readFileSync(join(at, 'refs'), 'utf8').split('\n').filter(Boolean);
+  /** A big repo on a slow disk takes minutes. Cut short, what was done by then is said, and that it isn't damage. */
+  const check = (then) => {
+    try {
+      // Twice: git tidying the repo meanwhile reads as commits that are gone.
+      const look = () => allThere(git, refs, { all: true, ms: 600_000 });
+      return look() || look();
+    } catch (err) {
+      if (err.message !== SLOW) throw err;
+      throw Error(
+        `Checking this repo’s commits took too long and was stopped. That doesn’t mean any are lost. ${then}`,
+      );
+    }
+  };
+  const whole = check('Nothing was changed. Try again when this machine is less busy.');
+  /** Whatever stands where a file or folder of the copy goes; a link itself, never what it points at. */
+  const clear = (p) => {
+    const st = lstatSync(p, { throwIfNoEntry: false });
+    if (st?.isDirectory()) rmSync(p, { recursive: true });
+    else if (st) unlinkSync(p);
+  };
+  const put = (dir, name) => {
+    const to = join(into, dir, name);
+    const folder = join(into, dir);
+    if (!real(folder)) clear(folder);
+    const old = lstatSync(to, { throwIfNoEntry: false });
+    const its = join(from, dir, name);
+    let same = false;
+    try {
+      same = old?.isFile() && sameBytes(to, its);
+    } catch {
+      // Gone since: git tidied it away. The copy's goes there.
+    }
+    if (old ? same : whole) return;
+    if (!real(folder)) mkdirSync(folder);
+    // Beside it, then in its place: never half a file under its name.
+    const tmp = join(folder, `tmp_rhesa_${process.pid}`);
+    clear(tmp);
+    cpSync(its, tmp);
+    if (old?.isDirectory()) clear(to);
+    renameSync(tmp, to);
+  };
+  for (const dir of readdirSync(from).filter((d) => /^[0-9a-f]{2}$/.test(d)))
+    for (const n of readdirSync(join(from, dir)).filter((x) => /^[0-9a-f]{38,62}$/.test(x))) put(dir, n);
+  // An index names its pack: last.
+  if (existsSync(join(from, 'pack')))
+    for (const n of readdirSync(join(from, 'pack'))
+      .filter((x) => /^pack-[0-9a-f]{40,64}\.[a-z]+$/.test(x))
+      .sort((a, b) => a.endsWith('.idx') - b.endsWith('.idx')))
+      put('pack', n);
+  if (!check('The copy’s files are back, but its branches and tags aren’t yet. Run the same command again.'))
+    throw Error('Some commits still can’t be read. The copy is kept as it is.');
+  const r = gitAfter(git, ['update-ref', '--no-deref', '--stdin'], {
+    input: refs
+      .map((l) => /^([0-9a-f]+) refs\/(.+)$/.exec(l))
+      .map((m) => `update refs/rhesa-saved/${id}/${m[2]} ${m[1]}\n`)
+      .join(''),
+  });
+  if (r.status !== 0) throw Error(printable(r.stderr).slice(0, 300));
+  log({ event: 'a safety copy was brought back', copy: id });
+  // Every commit of the copy reads; the rest of the repo is git's to say.
+  const fsck = `git -C ${shellWord(s.repo)} fsck`;
+  const sound = () => {
+    const r = gitAfter(git, ['fsck', '--no-dangling', '--no-progress'], {
+      timeout: (TESTING && Number(process.env.RHESA_FSCK_MS)) || 600_000,
+    });
+    if (r.error?.code === 'ETIMEDOUT')
+      throw Error(
+        `The copy is back, under refs/rhesa-saved/${id}/. Git’s check of the whole repo took too long and was stopped. That doesn’t mean anything is wrong. To run it yourself: ${fsck}`,
+      );
+    return r.status === 0;
+  };
+  // Every name in its git folder, and what each branch and tag says.
+  const files = () => {
+    try {
+      return [...readdirSync(git, { recursive: true }).sort(), ...savedRefs(git)].join('\n');
+    } catch {
+      return null;
+    }
+  };
+  // A fault only when seen twice, the second time with the repo's files as they were: git tidying it meanwhile reads
+  // as one too.
+  for (let look = 0; look < 3; look++) {
+    const was = files();
+    if (sound()) return refs.length;
+    if (look && was !== null && was === files())
+      throw Error(
+        `The copy is back, under refs/rhesa-saved/${id}/, but git still finds faults in this repo. See them: ${fsck}`,
+      );
+  }
+  throw Error(
+    `The copy is back, under refs/rhesa-saved/${id}/. This repo kept changing while git checked it, so that check couldn’t be finished. That doesn’t mean anything is wrong. When nothing else is using the repo, run: ${fsck}`,
+  );
+}
 /** Clones not back in time, by repo: { pid, began, at }, in this runner's own folder, so a restart knows them. */
 const CLONES = join(HOME, 'clones.json');
 const clones = () => {
@@ -8408,8 +8848,15 @@ const leadsOut = (f, to) => {
 let lastReport = 0;
 /** A pause or resume Rhesa didn't take the answer for: the next look waits a few seconds rather than asking at once. */
 let untold = false;
+/** When old copies were last cleared: at the first look, then hourly. */
+let lastSweep = 0;
 export async function tick(now = Date.now()) {
   untold = false;
+  // honesty: clears old copies on this computer once an hour; it moves no run and no stage.
+  if (now - lastSweep > 3_600_000) {
+    lastSweep = now;
+    sweepSaved(now);
+  }
   try {
     // Sessions already running are reported whatever happens next: paused or full, their state still reaches Rhesa.
     if (now - lastReport > 10_000) {
@@ -8970,6 +9417,15 @@ async function main(argv) {
       for (const client of Object.keys(CLIENT_HOOKS)) clientHooks(client, 'off', true);
       await unpair();
       console.log('Uninstalled. Your settings and log stay in place.');
+      // Nothing clears them once the runner is gone.
+      let left = true;
+      try {
+        left = Object.keys(savedAll()).length > 0;
+      } catch {}
+      if (left)
+        console.log(
+          `So do the copies of your repos’ commits, in ${SAVED}. Delete that folder if you don’t need them.`,
+        );
       return;
     }
     case 'pair':
@@ -9040,6 +9496,26 @@ async function main(argv) {
       );
       return;
     }
+    case 'saved': {
+      if (args[0]) {
+        const names = bringBack(args[0]);
+        console.log(
+          `Brought back ${names} branches and tags, as refs/rhesa-saved/${args[0]}/… Your own are as they were.`,
+        );
+        console.log(`See them: git for-each-ref refs/rhesa-saved/${args[0]}`);
+        return;
+      }
+      const copies = Object.entries(savedAll()).filter(([, s]) => s?.whole);
+      if (!copies.length)
+        console.log('No copies. One is made before each run in Auto or Skip permissions, and kept a week.');
+      if (copies.length)
+        console.log(
+          'Each holds everything committed in its repo then, a secret too if one was. Kept a week.',
+        );
+      for (const [id, s] of copies) console.log(`  ${id}  ${s.repo}  ${new Date(s.at).toLocaleString()}`);
+      if (copies.length) console.log(`Bring one back: ${me()} saved <copy>`);
+      return;
+    }
     case 'log':
       process.stdout.write(existsSync(LOG) ? readFileSync(LOG, 'utf8') : '');
       return;
@@ -9056,7 +9532,7 @@ async function main(argv) {
         'install | pair | allow <folder> [--product <id>] [--mode plan|default|acceptEdits|auto|bypassPermissions] [--confirm] | deny <folder> |',
       );
       console.log(
-        'list | pause | resume | log | unpair | uninstall | hooks codex|cursor [off] | reading on [--except <folder>]|off|show <id>',
+        'list | pause | resume | log | saved [<copy>] | unpair | uninstall | hooks codex|cursor [off] | reading on [--except <folder>]|off|show <id>',
       );
   }
 }
