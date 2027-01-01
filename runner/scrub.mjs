@@ -258,6 +258,25 @@ var CREDENTIALS = [
   ],
   [{ head: /\bBearer\s+/gi, value: /[A-Za-z0-9._~+/=-]*/y, min: 8 }, "id"]
 ];
+var folded = (w) => anyCase(w).replaceAll("[Ss]", "[Ss\u017F]").replaceAll("[Kk]", "[Kk\u212A]");
+var AT = folded("at");
+var DOT = folded("dot");
+var ENDINGS = folded("com|net|org|io|co|de|fr|es|it|nl|uk|ch|at|eu|app|dev|test|me|ai|info|biz");
+var following = (who, words) => String.raw`(?<=\b(?:${folded(who)})\s{1,3})(?:${folded(words)})`;
+var SENTENCES = (() => {
+  const verbs = folded(
+    "looked|looking|stared|arrived|clicked|tapped|pressed|stopped|started|worked|working|crashed|crashes|failed|froze|freezes|hangs|happened|waited|waiting|stayed|pointed|opened"
+  );
+  const before = [
+    verbs,
+    following("i", "am|was"),
+    following("we|you|they", "are|were"),
+    following("he|she|it|this|that", "is|was"),
+    following("am|is|was|are|were|get|got", "stuck"),
+    String.raw`(?<=(?:^|[!?]\s)\s{0,2})${folded("stuck")}`
+  ].join("|");
+  return String.raw`(?!(?:(?:${before})\s+${AT}\s+[\p{L}\p{M}]+|${folded("nothing")}\s+${AT}\s+${folded("all")})\.\s+(?:It|At|Me|App|Test|Info|AI|Dev)(?:['’]\p{Ll}|\s+(?!${DOT}\b)\p{Ll}))`;
+})();
 var RULES = [
   // An element id or data attribute that names a person: what the button makes of the host page's own ids.
   [/#(?:user|customer|account|member|profile|client|person|contact|kunde)[-_][\w.-]+/gi, "id", "first"],
@@ -274,13 +293,14 @@ var RULES = [
   // An address written for people: "anna at host dot com", "[at]", "(at)".
   [
     // Only an address: the last label is a domain ending, so "look at the dot on the screen" stays a sentence.
+    // Two sentences that read like one (SENTENCES) stay too.
     // It starts only where a run of its letters starts, and each "at" and "dot" has one way through its spaces, so a
     // long word or run of spaces is read once.
     // Right where one ends, it may start again ("anna at x dot com.bob at corp dot com").
     starts(
       String.raw`[\p{L}\p{M}\p{N}._%+-]`,
-      String.raw`${LB}[\p{L}\p{M}\p{N}._%+-]+(?:\s*(?:\[at\]|\(at\)|\{at\})\s*|\s+at\s+)[\p{L}\p{M}\p{N}-]+(?:(?:\s*(?:\.|\[dot\]|\(dot\))\s*|\s+dot\s+)[\p{L}\p{M}\p{N}-]+)*(?:\s*(?:\.|\[dot\]|\(dot\))\s*|\s+dot\s+)(?:com|net|org|io|co|de|fr|es|it|nl|uk|ch|at|eu|app|dev|test|me|ai|info|biz)\b`,
-      "iu"
+      String.raw`${LB}${SENTENCES}[\p{L}\p{M}\p{N}._%+-]+(?:\s*(?:\[${AT}\]|\(${AT}\)|\{${AT}\})\s*|\s+${AT}\s+)[\p{L}\p{M}\p{N}-]+(?:(?:\s*(?:\.|\[${DOT}\]|\(${DOT}\))\s*|\s+${DOT}\s+)[\p{L}\p{M}\p{N}-]+)*(?:\s*(?:\.|\[${DOT}\]|\(${DOT}\))\s*|\s+${DOT}\s+)(?:${ENDINGS})(?![\w\u017f\u212a])`,
+      "u"
     ),
     "email",
     "first"
@@ -391,7 +411,7 @@ function scrubber(known = [], { remember = false, additions = true } = {}) {
       if (m[0]) out.push({ s: m.index ?? 0, e: (m.index ?? 0) + m[0].length, kind, rank });
     return out;
   };
-  const folded = (t) => {
+  const folded2 = (t) => {
     let text2 = "";
     const from = [];
     const to = [];
@@ -418,7 +438,7 @@ function scrubber(known = [], { remember = false, additions = true } = {}) {
     const spans = read(t, given, false);
     if (!additions) return spans;
     if (alike && /^[\x00-\x7f]*$/.test(t)) return spans;
-    const f = folded(t);
+    const f = folded2(t);
     if (alike && f.text === t && !new RegExp("\\p{M}", "u").test(t)) return spans;
     for (const x of read(f.text, other, true, f.from))
       spans.push({ ...x, s: f.from[x.s] ?? 0, e: f.to[x.e - 1] ?? t.length });
@@ -652,7 +672,7 @@ function scrubber(known = [], { remember = false, additions = true } = {}) {
   const holds = (s) => {
     if (!kept.size) return false;
     const t = normalise(s);
-    return [t, folded(t).text].some((x) => reOf(kept).test(x));
+    return [t, folded2(t).text].some((x) => reOf(kept).test(x));
   };
   const restore = (s) => s.replace(PLACEHOLDER, (m, kind, n) => toReal.get(canon(kind, n)) ?? m);
   const plain = (s) => s.replace(PLACEHOLDER, (_, kind) => canon(kind));
