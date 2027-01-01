@@ -8456,7 +8456,8 @@ const allThere = (git, refs, { all = false, env = {}, ms = 120_000 } = {}) => {
       all ? [] : ['--not', '--remotes'],
     ),
     {
-      env: { GIT_NO_LAZY_FETCH: '1', ...env },
+      // Never commits lent by the shell this runs from: the copy wouldn't hold them.
+      env: { GIT_NO_LAZY_FETCH: '1', GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined, ...env },
       input: refs.map((l) => `${l.split(' ')[0]}\n`).join(''),
       timeout: (TESTING && Number(process.env.RHESA_CHECK_MS)) || ms,
     },
@@ -8465,6 +8466,13 @@ const allThere = (git, refs, { all = false, env = {}, ms = 120_000 } = {}) => {
   if (r.error?.code === 'ETIMEDOUT') throw Error(SLOW);
   return r.status === 0;
 };
+const BORROWS = 'it borrows commits from another folder';
+/** Whether a folder holds only folders and plain files, all the way down: never a link, itself included. */
+const onlyFiles = (at) =>
+  lstatSync(at).isDirectory() &&
+  readdirSync(at, { withFileTypes: true }).every((e) =>
+    e.isDirectory() ? onlyFiles(join(at, e.name)) : e.isFile(),
+  );
 /** Makes one for a run about to start or go on. Its id, or null: that run asks for each command, and the log says why. */
 export function saveRepo(job, repoPath, now = Date.now()) {
   const id = `${job.ref}-${now.toString(36)}`;
@@ -8475,6 +8483,10 @@ export function saveRepo(job, repoPath, now = Date.now()) {
     if (!at) throw Error('no name for it');
     const repo = realOf(repoPath);
     const git = join(repo, '.git');
+    // A clone that borrows commits from another folder (git clone --shared, --reference), or whose git folder names another
+    // as its own: a copy would borrow them too, so it would read as whole and hold almost nothing once that folder goes.
+    if (existsSync(join(git, 'objects', 'info', 'alternates')) || existsSync(join(git, 'commondir')))
+      throw Error(BORROWS);
     privateFolder(SAVED);
     const before = savedAll();
     // Never into a folder that is there: another copy's, or one nobody made here.
@@ -8486,6 +8498,8 @@ export function saveRepo(job, repoPath, now = Date.now()) {
       // The names first: git writes a commit before the branch that names it, so the copy has each one's.
       const refs = savedRefs(git);
       const { no, bytes, go } = copyWhole(join(git, 'objects'), own, repo);
+      // A run may move a commit's file away and leave a link: read through it, the copy would seem whole.
+      if (!no && !onlyFiles(own)) return { no: BORROWS };
       if (!no && !allThere(git, refs, { env: { GIT_OBJECT_DIRECTORY: own } })) throw Error('it wasn’t whole');
       return { no, bytes, go, refs };
     };
