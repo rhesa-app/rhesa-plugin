@@ -223,9 +223,10 @@ const NC = (TESTING && process.env.RHESA_NC) || '/usr/bin/nc';
 /**
  * The look for jobs, saying what this runner checks (docs/runs.md): 9 runs Codex jobs and checks their sentence
  * (`does`); 10 also takes a restart signed by Rhesa's key where it takes a Start so (signedFor 'restart', 21 Dec 2026);
- * 11 hears which sessions were hooked up again in Rhesa (hookedThere).
+ * 11 hears which sessions were hooked up again in Rhesa (hookedThere); 12 leaves a session's hook word that a note waits
+ * (`flagNotes`, R-238); 13 answers a stop given again as it did the first time (`stopsSaid`).
  */
-export const PROTOCOL = 11;
+export const PROTOCOL = 13;
 /**
  * What a Codex run does, as the Start card says it before the press and as the job it signs holds it word for word
  * (the lead's decision of 19 Dec 2026, step 5): a job whose sentence isn't exactly this is refused.
@@ -1803,6 +1804,25 @@ export function pausedRev(session, agent) {
   } catch {
     return 0;
   }
+}
+/**
+ * Word for a session's own hook, or one teammate's, that a note waits in Rhesa: an empty file, looked for after each tool
+ * (hooks/after-tool.mjs), so the note needn't wait for the turn to end. It holds nothing and permits nothing: the hook
+ * takes it away, asks Rhesa and checks what it gets as at a turn's end. Only for a session that checked in here and
+ * isn't unhooked here. One that can't be written is no loss: the note comes at the turn's end.
+ */
+export function flagNotes(list) {
+  for (const x of list.slice(0, 50))
+    try {
+      if (typeof x?.session !== 'string' || !SESSION_ID.test(x.session)) continue;
+      if (x.agent !== undefined && !(typeof x.agent === 'string' && AGENT_KEY.test(x.agent))) continue;
+      const rec = sessionRecord(x.session);
+      if (rec.session !== x.session || rec.unhooked === true) continue;
+      guardHome();
+      const f = join(SESSIONS, `${x.session}.${x.agent ? `${x.agent}.` : ''}note`);
+      // A file of its own (O_EXCL), never through a link left in its place; one already there says the same.
+      writeFileSync(f, '', { mode: 0o600, flag: 'wx' });
+    } catch {}
 }
 /**
  * Each pause and resume Rhesa handed over: checked, applied, logged here, and answered with the change it applied.
@@ -5691,10 +5711,12 @@ const refOfListing = (s, repoPath) => {
 };
 
 /** Ends a session this Mac started: `claude stop` with the short id from its own record, never one Rhesa sent. */
-export function stopJob(jobId) {
+export function stopJob(jobId, begun = false) {
   const rec = started()[jobId];
   const short = rec?.short;
   if (typeof short !== 'string' || !/^[0-9a-f]{4,12}$/.test(short)) throw Error('not started here');
+  // Begun before, and the runner ended before it kept the outcome: stopped by its record, or below by its listing.
+  if (begun && rec.stoppedAt) return short;
   // A Codex run: its own process group, from this computer's record, only while it still goes.
   if (rec.agent === 'codex') {
     if (!stopCodex(jobId, rec)) throw Error('not running');
@@ -5711,6 +5733,10 @@ export function stopJob(jobId) {
   }
   const s = Array.isArray(list) ? list.find((x) => x?.id === short) : null;
   if (!ownListing(s, rec)) throw Error('not started here');
+  if (begun && s.state === 'stopped') {
+    startedKeep(jobId, { stoppedAt: Date.now() });
+    return short;
+  }
   if (s.state !== 'working' && s.state !== 'blocked') throw Error('not running');
   // Blocked with its process gone (Claude Code stopped it after an hour idle), and no other listing of that same
   // conversation running: nothing runs to stop, and `claude stop` refuses one ("couldn't confirm … was stopped"). It is
@@ -5958,27 +5984,65 @@ async function restarts(list, pin, now) {
   }
 }
 
+/**
+ * What came of each stop this runner took, by its id, until the stop is long over: Rhesa gives one again when it never
+ * heard the answer, and hears the same one. With no state it was begun and the runner ended before it was done: done then.
+ */
+const STOPS_SAID = join(HOME, 'stops-done.json');
+const stopsSaid = () => {
+  try {
+    const v = JSON.parse(readFileSync(STOPS_SAID, 'utf8'));
+    return v && typeof v === 'object' ? v : {};
+  } catch {
+    return {};
+  }
+};
+const keepStop = (stop, state, reason, now) => {
+  const all = Object.fromEntries(Object.entries(stopsSaid()).filter(([, x]) => x?.until > now));
+  all[stop.id] = { nonce: stop.nonce, state, reason, until: stop.expires + MARGIN_MS };
+  const tmp = `${STOPS_SAID}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(all), { mode: 0o600 });
+  renameSync(tmp, STOPS_SAID);
+};
+const tellStop = (id, state, why) =>
+  api(`/v1/runner/stops/${id}`, {
+    method: 'POST',
+    body: JSON.stringify({ state, ...(why ? { reason: why } : {}) }),
+  }).catch(() => {});
+
 /** Each stop Rhesa passed on: checked, logged here and in Rhesa, and done or refused. */
 async function stops(list, pin, now) {
   const done = [];
   for (const { stop, assertion } of list) {
+    const all = stopsSaid();
+    const had =
+      Object.hasOwn(all, String(stop?.id)) && all[stop.id]?.nonce === stop.nonce ? all[stop.id] : null;
+    if (had?.state) {
+      await tellStop(stop.id, had.state, had.reason);
+      done.push({ id: stop.id, state: had.state, reason: had.reason ?? null });
+      continue;
+    }
     let why;
     try {
       why = stopRefusal(stop, assertion ?? null, pin, {
         now,
         mine: (id) => Object.hasOwn(started(), id),
         requireSigned: signingRequired(),
-        seen: stopNonces.seen,
+        seen: (nonce) => !had && stopNonces.seen(nonce),
       });
-      if (!why) stopNonces.keep(stop.nonce, stop.expires, now);
+      if (!why) {
+        keepStop(stop, null, null, now);
+        stopNonces.keep(stop.nonce, stop.expires, now);
+      }
     } catch {
       why = UNREADABLE;
     }
     let short = null;
-    if (!why)
+    const taken = !why;
+    if (taken)
       try {
         log({ event: 'stopping', stop: stop.id, job: stop.job, signed: !!assertion }); // no line, no stop
-        short = stopJob(stop.job);
+        short = stopJob(stop.job, !!had);
       } catch (err) {
         why = printable(err.message ?? err).slice(0, 120);
       }
@@ -5990,10 +6054,11 @@ async function stops(list, pin, now) {
       reason: why,
       session: short,
     });
-    await api(`/v1/runner/stops/${stop?.id}`, {
-      method: 'POST',
-      body: JSON.stringify({ state, ...(why ? { reason: why } : {}) }),
-    }).catch(() => {});
+    if (taken)
+      try {
+        keepStop(stop, state, why ?? null, now);
+      } catch {} // told now; given again, it is tried again
+    await tellStop(stop?.id, state, why);
     done.push({ id: stop?.id, state, reason: why ?? null });
   }
   return done;
@@ -6237,6 +6302,7 @@ export async function once(now = Date.now(), wait = 25, stopsOnly = false) {
   // Pauses before jobs, room or not: pausing is the safe way. One Rhesa didn't take is handed over again; the next look
   // waits a little first (`untold`), so a Mac that can't answer doesn't ask in a tight loop.
   if (Array.isArray(got?.pauses) && got.pauses.length && !(await pauses(got.pauses))) untold = true;
+  if (Array.isArray(got?.notes)) flagNotes(got.notes);
   for (const { job, assertion } of jobs) {
     let why;
     try {

@@ -8,8 +8,9 @@
  *
  * Runs after every tool, so it loads nothing unless the marker is there: one look at a file, then out. Only then does it
  * load the session hook and tell Rhesa, with a short timeout. After post_update it also tells Rhesa where an agent's ask
- * was made (askedHere), and after any tool an ask it couldn't tell it of (bindAgain). It prints nothing and decides
- * nothing about any tool.
+ * was made (askedHere), and after any tool an ask it couldn't tell it of (bindAgain). It decides nothing about any tool,
+ * and prints one thing only: a note of the person's, when the runner left word that one waits for this very session or
+ * helper (session-hook.mjs `betweenNote`, R-238), so it is read before the agent's next step.
  */
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -84,17 +85,23 @@ async function main() {
   // And an ask Rhesa wasn't told of when it was made (session-hook.mjs `bindAgain`): told again now.
   let prompts = false;
   let asks = false;
+  let note = false;
   if (afterTool)
     try {
       const names = readdirSync(join(HOME, 'sessions'));
       prompts = names.some((n) => n.startsWith(`${session}.prompt-`));
       asks = names.some((n) => n.startsWith(`${session}.ask-`));
+      // Whose it is, the hook it loads says: the session's own never goes to a helper, nor a helper's to another.
+      note =
+        input.hook_event_name === 'PostToolUse' &&
+        names.some((n) => n.startsWith(`${session}.`) && n.endsWith('.note'));
     } catch {}
   await Promise.all([
     asked,
     marker ? import('./session-hook.mjs').then((h) => h.answered(input, !afterTool)) : null,
     asks ? import('./session-hook.mjs').then((h) => h.bindAgain(input)) : null,
     prompts ? import('./session-hook.mjs').then((h) => h.ran(input)) : null,
+    note ? import('./session-hook.mjs').then((h) => h.betweenNote(input)) : null,
   ]);
 }
 

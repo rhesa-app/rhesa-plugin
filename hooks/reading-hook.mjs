@@ -44,7 +44,7 @@ import {
   seenSince,
   tellOff,
 } from '../runner/rhesa-runner.mjs';
-import { allowedSince, api, ready, unhookedHere } from './session-hook.mjs';
+import { allowedSince, api, codesOf, ready, unhookedHere } from './session-hook.mjs';
 
 // Each setting under either name, Rhesa's or Merle's as it was until 28 Nov 2026: one set both ways that disagrees stops
 // here, before anything is read, so a harness's MERLE_* never loses to a RHESA_* left in the shell.
@@ -373,7 +373,11 @@ export async function readTurn(input, now = Date.now(), last = false, clock = ()
       save(input.session_id, { offset: next, head, sentAt: now });
       return 'unreadable';
     }
-    const r = render(x.lines);
+    // A code its notes carry never leaves, should the agent have written one down (session-hook.mjs makeCode).
+    const codes = codesOf(input.session_id);
+    const r = render(
+      x.lines.map((l) => ({ ...l, text: codes.reduce((t, c) => t.replaceAll(c, '[code]'), l.text) })),
+    );
     if (!r.text) {
       save(input.session_id, { ...st, offset: next, head });
       return 'nothing';

@@ -95,7 +95,7 @@ change a setting.
 On a Mac paired with Rhesa's runner (its `pair` opens Rhesa with the code filled in; [install steps](https://rhesa.app/coding-agents#runner)), the plugin hooks up each Claude Code session in a folder you
 allowed with the runner's `allow` command (`node "$HOME/Library/Application Support/Rhesa/runner/rhesa-runner.mjs" allow . --product <product id>`,
 in the repo's folder; the product id is the first line of the product's page in Rhesa's Settings). On Rhesa's Agents page you then see each
-session's state and send it a note, or Approve its work, and the session picks the note up itself: at the end of its turn, or, if it's idle, a hook waiting in
+session's state and send it a note, or Approve its work, and the session picks the note up itself: right after one of its tool calls or at the end of its turn, or, if it's idle, a hook waiting in
 the background wakes it. The hooks only dial out to Rhesa with the Mac's token from the Keychain; nothing listens on the
 Mac. A note reaches only the session it's addressed to, arrives labelled as the founder's word, and is logged in Rhesa
 and in `~/Library/Logs/Rhesa/notes.jsonl`. It can't approve a tool call: permission prompts still ask on the Mac.
