@@ -38,6 +38,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  truncateSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir, hostname, userInfo } from 'node:os';
@@ -145,6 +146,8 @@ const HOOKS_SHA = (() => {
   }
 })();
 const SESSIONS = join(HOME, 'sessions');
+/** A file per note this computer put in front of an agent, by its id alone: empty until Rhesa took its receipt. */
+const TAKEN = join(HOME, 'taken');
 /** Signed notes' nonces: a store of their own, apart from the runner's jobs, each taken once under its lock. */
 export const noteNonces = nonceStore(join(HOME, 'notes-nonces.json'));
 /** Allows from Rhesa for a permission prompt, each taken once (R-221). */
@@ -180,6 +183,12 @@ const WAIT = Math.max(
 const PING_MS = Math.max(1, Number(process.env.RHESA_HOOK_PING ?? process.env.MERLE_HOOK_PING) || 300) * 1000;
 const CHECK_MS =
   Math.max(1, Number(process.env.RHESA_HOOK_CHECK ?? process.env.MERLE_HOOK_CHECK) || 30) * 1000;
+/**
+ * When a waiter on a socket looks once more with no wake: a note Rhesa gave a hook that died is offered again two minutes
+ * on (sessions.ts HANDED_MS), and nothing wakes it for that.
+ */
+const AGAIN_MS =
+  Math.max(1, Number(process.env.RHESA_HOOK_AGAIN ?? process.env.MERLE_HOOK_AGAIN) || 135) * 1000;
 /** A note waits a day for a sleeping Mac (sessions.ts NOTE_MS), plus a few minutes for clocks apart. */
 const NOTE_MS = 24 * 3_600_000;
 const MARGIN_MS = 5 * 60_000;
@@ -291,7 +300,10 @@ const saveLocal = (short, v) => {
   writeFileSync(tmp, JSON.stringify({ ...local(short), ...v }), { mode: 0o600 });
   renameSync(tmp, to);
 };
-/** Unhooked here (/rhesa unhook): it takes nothing, whatever Rhesa says, until it's hooked up here again. */
+/**
+ * Unhooked here (/rhesa unhook): it takes nothing, whatever Rhesa says, until it's hooked up here again. Or unhooked in
+ * Rhesa, once an answer said so (`unhookedBy`, offThere): nothing of it is sent until it's hooked up again, there or here.
+ */
 export const unhookedHere = (input) => local(shortOf(input.session_id)).unhooked === true;
 /** Claude Code's permission modes, as a hook's input names them; and the ones in which it still asks before a tool. */
 const MODES = ['default', 'plan', 'acceptEdits', 'auto', 'dontAsk', 'bypassPermissions'];
@@ -315,14 +327,42 @@ const logNote = (entry) =>
     mode: 0o600,
   });
 
+/** The Agent calls of a session held for their helpers' tasks (event.mjs), with their lock, mark and any stale lock. */
+const forgetPending = (short) => {
+  try {
+    for (const n of readdirSync(join(HOME, 'pending')))
+      if (n.startsWith(`${short}.`)) rmSync(join(HOME, 'pending', n), { force: true });
+  } catch {}
+};
+/**
+ * Unhooked in Rhesa, as its answer said: kept in the session's own record, which every hook and the runner check before
+ * they send (docs/sessions.md, Unhook). The runner takes it away once the session is hooked up again in Rhesa
+ * (rhesa-runner.mjs hookedThere), or /rhesa hookup does. One unhooked at this computer stays its own.
+ */
+const offThere = (session) => {
+  if (typeof session !== 'string' || !SESSION_ID.test(session)) return;
+  const short = shortOf(session);
+  if (local(short).unhooked === true) return;
+  try {
+    saveLocal(short, { session, unhooked: true, unhookedBy: 'rhesa' });
+  } catch {}
+  forgetPending(short);
+};
+
+/** Every call a session's hooks make. An answer that says the session is unhooked there marks it here (offThere). */
 export const api = async (pin, path, init = {}, ms = 10_000) => {
   const r = await fetch(`${pin.origin}${path}`, {
     ...init,
     headers: { 'content-type': 'application/json', authorization: `Bearer ${pin.token}` },
     signal: AbortSignal.timeout(ms),
   });
-  if (!r.ok) throw Object.assign(new Error(`merle ${r.status}`), { status: r.status });
-  return r.json();
+  if (!r.ok) {
+    offThere((await r.json().catch(() => null))?.unhookedSession);
+    throw Object.assign(new Error(`merle ${r.status}`), { status: r.status });
+  }
+  const said = await r.json();
+  offThere(said?.unhookedSession);
+  return said;
 };
 
 /** Why this Mac won't take a note, or null. */
@@ -410,8 +450,69 @@ export function noteText(note, { short, worktree, host, signed, prompts }) {
   ].join('\n');
 }
 
-/** What the hook still tells Rhesa once it has printed: refusals, waited for before it ends. */
+/** What the hook still tells Rhesa once it has printed: refusals and receipts, waited for before it ends. */
 const afterOutput = [];
+/** The notes `take` returned words for, by id: marked once those words are printed (`printed`). */
+const toMark = [];
+const takenHere = (id) => existsSync(join(TAKEN, id));
+/**
+ * Tells Rhesa which notes this computer put in front of an agent, those an earlier hook couldn't tell too. Each keeps its
+ * file a day past its own, so one offered again meanwhile is never printed twice.
+ */
+async function tellTaken(pin, unkept) {
+  let names = [];
+  try {
+    names = readdirSync(TAKEN).filter((n) => NOTE_ID.test(n));
+  } catch {}
+  const ids = [...unkept];
+  for (const n of names)
+    try {
+      const at = statSync(join(TAKEN, n));
+      if (Date.now() - at.mtimeMs > 2 * NOTE_MS) rmSync(join(TAKEN, n), { force: true });
+      else if (at.size === 0) ids.push(n);
+    } catch {}
+  if (!ids.length) return;
+  const some = ids.slice(0, 20);
+  await api(pin, '/v1/runner/hook/notes/taken', {
+    method: 'POST',
+    body: JSON.stringify({ ids: some }),
+  }).catch((err) => {
+    // A Rhesa from before receipts took the note as delivered already. Anything else is told again.
+    if (err?.status !== 404) throw err;
+  });
+  for (const n of some)
+    try {
+      writeFileSync(join(TAKEN, n), 'told', { mode: 0o600, flag: 'r+' });
+    } catch {}
+}
+/**
+ * Puts the words out, then keeps and tells which notes they were. Only once the write is through, never after the call
+ * alone: a pipe's writes may still be on their way when it returns (Node, "A note on process I/O"). A hook that dies
+ * before, or whose reader is gone, leaves the note to be offered again, so the worst is one the agent reads twice, never
+ * one it doesn't get.
+ */
+async function say(pin, stream, text) {
+  if (text) {
+    const out = await new Promise((done) => {
+      stream.once('error', () => done(false));
+      stream.write(`${text}\n`, (err) => done(!err));
+    });
+    if (!out) toMark.length = 0;
+  }
+  printed(pin);
+}
+function printed(pin) {
+  // One whose file can't be written is told of all the same.
+  const unkept = [];
+  for (const id of toMark.splice(0))
+    try {
+      mkdirSync(TAKEN, { recursive: true, mode: 0o700 });
+      writeFileSync(join(TAKEN, id), '', { mode: 0o600, flag: 'wx' });
+    } catch {
+      unkept.push(id);
+    }
+  afterOutput.push(tellTaken(pin, unkept).catch(() => {}));
+}
 /** Checks each note, logs each, tells Rhesa which it refused, and returns the words of those it took. */
 async function take(pin, notes, input, by, agent = null) {
   const now = Date.now();
@@ -419,6 +520,14 @@ async function take(pin, notes, input, by, agent = null) {
   const me = { short: shortOf(input.session_id), worktree: worktreeOf(input.cwd), host: hostname() };
   const out = [];
   for (const { note, assertion } of notes) {
+    // Printed here already, and Rhesa hasn't heard so: it is told again, and the agent isn't given it twice. Only a note
+    // it offers a second time, so never a signed one, whose nonce refuses a copy below.
+    if (!assertion && typeof note?.id === 'string' && NOTE_ID.test(note.id) && takenHere(note.id)) {
+      try {
+        truncateSync(join(TAKEN, note.id));
+      } catch {}
+      continue;
+    }
     let why;
     try {
       // Unhooked here while the look was open: refused, whatever Rhesa handed over.
@@ -451,6 +560,7 @@ async function take(pin, notes, input, by, agent = null) {
         );
       continue;
     }
+    toMark.push(note.id);
     out.push(noteText(note, { ...me, signed: !!assertion, prompts: prompts(input) }));
   }
   return out;
@@ -473,7 +583,7 @@ const checkin = (pin, input, event, client, quiet = false) =>
       ...(input.cwd ? { cwd: input.cwd } : {}),
     });
     // A session's first start: the event hook ran beside this one, before its record was here, and left nothing.
-    if (event === 'start')
+    if (event === 'start' && r.hooked)
       await import('./event.mjs').then((e) => e.spool(e.factOf(input), input.cwd)).catch(() => false);
     return r;
   });
@@ -617,7 +727,7 @@ const serviceStaleHere = () => {
 
 async function start(input, client) {
   const pin = ready(input);
-  if (!pin) return 0;
+  if (!pin || unhookedHere(input)) return 0;
   const r = await checkin(pin, input, 'start', client);
   // This Mac's installed runner follows this plugin's, once Rhesa says this copy is the one it published (refreshInstalled).
   let refreshed = null;
@@ -734,6 +844,44 @@ async function waiting(input) {
 export const POST_UPDATE = /^mcp__(?:[A-Za-z0-9_-]+__post_update|(?:rhesa|plugin_rhesa_rhesa)__ask)$/;
 /** post_update's own block for an ask (copy-mcp.ts `MCP.said.ask`): the id, then Rhesa's short fixed sentence. */
 const ASK_BLOCK = /^Rhesa ask (k-[a-z]{10}): [^\n]{1,100}$/;
+/** How long after an ask Rhesa still binds it (session-asks.ts BIND_MS). */
+const BIND_MS = 5 * 60_000;
+const askFile = (session, ask) => join(SESSIONS, `${session}.ask-${ask}`);
+/** Tells Rhesa where an ask was made; false when it may still take it: no answer, a fault of its own, too many calls. */
+const bindAsk = (pin, session, ask) =>
+  api(pin, '/v1/runner/hook/ask', { method: 'POST', body: JSON.stringify({ session, ask }) }, 2_000).then(
+    () => true,
+    (err) => err?.status >= 400 && err.status < 500 && err.status !== 408 && err.status !== 429,
+  );
+/**
+ * Asks of this session Rhesa wasn't told of (askedHere's one call failed): told again after each tool, as the turn ends
+ * and while the session waits, until Rhesa takes it, says it can't be, or its five minutes are over. An ask it never
+ * hears of can't be answered here.
+ */
+export async function bindAgain(input) {
+  if (typeof input?.session_id !== 'string' || !SESSION_ID.test(input.session_id)) return 0;
+  const lead = `${input.session_id}.ask-`;
+  let names = [];
+  try {
+    names = readdirSync(SESSIONS).filter(
+      (n) => n.startsWith(lead) && /^k-[a-z]{10}$/.test(n.slice(lead.length)),
+    );
+  } catch {}
+  if (!names.length) return 0;
+  const pin = unhookedHere(input) ? null : ready(input);
+  await Promise.all(
+    names.map(async (n) => {
+      const f = join(SESSIONS, n);
+      let over = true;
+      try {
+        over = Date.now() - statSync(f).mtimeMs > BIND_MS;
+      } catch {}
+      if (over || !pin || (await bindAsk(pin, input.session_id, n.slice(lead.length))))
+        rmSync(f, { force: true });
+    }),
+  );
+  return 0;
+}
 /**
  * Where an agent's ask was made (after-tool.mjs, after post_update): the ask id Rhesa put in the tool's own answer, and
  * Claude Code's id for this session, go to Rhesa with this Mac's token, so a person's answer comes back here only.
@@ -752,12 +900,11 @@ export async function askedHere(input) {
   if (ids.length !== 1) return 0;
   const pin = ready(input);
   if (!pin || unhookedHere(input)) return 0;
-  await api(
-    pin,
-    '/v1/runner/hook/ask',
-    { method: 'POST', body: JSON.stringify({ session: input.session_id, ask: ids[0] }) },
-    2_000,
-  ).catch(() => null);
+  if (!(await bindAsk(pin, input.session_id, ids[0])))
+    try {
+      mkdirSync(SESSIONS, { recursive: true });
+      writeFileSync(askFile(input.session_id, ids[0]), '', { mode: 0o600, flag: 'wx' });
+    } catch {}
   return 0;
 }
 /**
@@ -855,6 +1002,7 @@ export function quietText(names) {
 async function nextNote(input, client) {
   const pin = ready(input);
   if (!pin || !logWritable() || unhookedHere(input)) return 0;
+  afterOutput.push(bindAgain(input).catch(() => 0));
   const asks = canAsk(input, client);
   const r = await checkin(pin, input, 'stop', client, asks);
   if (!r.hooked) return 0;
@@ -865,13 +1013,13 @@ async function nextNote(input, client) {
     (input.status !== 'completed' || !(Number(input.loop_count ?? 0) < CURSOR_LOOPS))
   )
     return 0;
-  const got = await api(pin, `/v1/runner/hook/notes?session=${input.session_id}&wait=0`);
+  const got = await api(pin, `/v1/runner/hook/notes?session=${input.session_id}&wait=0&receipt=1`);
   const words = await take(pin, got.notes ?? [], input, 'stop');
   // A person's note goes alone.
   const quiet = asks && !words.length && !got.unhooked ? quietText(r.quiet) : null;
   if (quiet) words.push(quiet);
-  if (!words.length) return 0;
-  process.stdout.write(`${JSON.stringify(outputOf(client, 'Stop', words.join('\n\n---\n\n')))}\n`);
+  const text = words.length ? JSON.stringify(outputOf(client, 'Stop', words.join('\n\n---\n\n'))) : '';
+  await say(pin, process.stdout, text);
   return 0;
 }
 
@@ -885,23 +1033,32 @@ async function agentNote(input) {
   if (!pin || !logWritable() || unhookedHere(input)) return 0;
   const { subOf } = await import('./event.mjs');
   const agent = subOf(input.session_id, input.agent_id);
-  const got = await api(pin, `/v1/runner/hook/notes?session=${input.session_id}&agent=${agent}&wait=0`);
+  const got = await api(
+    pin,
+    `/v1/runner/hook/notes?session=${input.session_id}&agent=${agent}&wait=0&receipt=1`,
+  );
   const words = await take(pin, got.notes ?? [], input, 'agent', agent);
-  if (!words.length) return 0;
+  if (!words.length) {
+    printed(pin);
+    return 0;
+  }
   const text = words.join('\n\n---\n\n');
   const out =
     input.hook_event_name === 'SubagentStart'
       ? { hookSpecificOutput: { hookEventName: 'SubagentStart', additionalContext: text } }
       : { decision: 'block', reason: text };
-  process.stdout.write(`${JSON.stringify(out)}\n`);
+  await say(pin, process.stdout, JSON.stringify(out));
   return 0;
 }
 
+/** Rhesa closes the socket of a session unhooked there with this (wakes.ts UNHOOKED). */
+const UNHOOKED = 4004;
 /**
  * The waiter on a socket (Rhesa's wakes.ts): Rhesa sends on it when a note lands for this session, and nothing is asked
- * meanwhile. It looks once as it opens (anything queued before), once per wake, and once when the session's pause file
- * changes, each the usual way (the signed note path). What a wake says is never read: it only says to look. Undefined
- * when the socket won't open (an older Rhesa, no WebSocket in this Node): the caller looks every 25 seconds as before.
+ * meanwhile. It looks once as it opens (anything queued before), once per wake, once two minutes after the last of
+ * those (a note whose hook died), and once when the session's pause file changes, each the usual way (the signed note
+ * path). What a wake says is never read: it only says to look. Undefined when the socket won't open (an older Rhesa, no
+ * WebSocket in this Node): the caller looks every 25 seconds as before.
  * Null when one that opened closes: the caller opens it again.
  */
 async function sleepOnSocket(pin, input, still, mine) {
@@ -935,7 +1092,10 @@ async function sleepOnSocket(pin, input, still, mine) {
   };
   next();
   ws.onmessage = () => wake('wake');
-  ws.onclose = () => wake('closed');
+  ws.onclose = (e) => {
+    if (e.code === UNHOOKED) offThere(input.session_id);
+    wake('closed');
+  };
   ws.onerror = () => wake('closed');
   const ping = () => {
     try {
@@ -945,30 +1105,33 @@ async function sleepOnSocket(pin, input, still, mine) {
   const pinger = setInterval(ping, PING_MS); // honesty: a keep-alive Rhesa's edge answers; moves no stage
   let pause = pausedRev(input.session_id);
   let look = true;
+  let again = 0;
   try {
     for (;;) {
       if (look) {
         look = false;
+        again = again === null ? 0 : Date.now() + AGAIN_MS;
         // As the poll does before every look: a note it can't log is never taken (the poll waits that out).
         if (!logWritable() || unhookedHere(input)) return null;
         let got;
         try {
           got = await api(
             pin,
-            `/v1/runner/hook/notes?session=${input.session_id}&wait=0&paused=${pause ?? 'none'}`,
+            `/v1/runner/hook/notes?session=${input.session_id}&wait=0&receipt=1&paused=${pause ?? 'none'}`,
           );
         } catch (err) {
           if (err?.status === 401) return 0; // the Mac was removed
           return null;
         }
-        if (got.unhooked) return null; // the poll looks slowly while it's unhooked
-        // Rhesa handed these over once and won't again: deliver them even if a newer waiter took over meanwhile.
+        if (got.unhooked) return null; // the waiter asks nothing while it's unhooked
+        // Rhesa gives these to no other hook for two minutes: deliver them even if a newer waiter took over meanwhile.
         const words = await take(pin, got.notes ?? [], input, 'wait');
         if (words.length) {
           if (still()) rmSync(mine, { force: true });
-          process.stderr.write(`${words.join('\n\n---\n\n')}\n`);
+          await say(pin, process.stderr, words.join('\n\n---\n\n'));
           return 2; // wakes the session (asyncRewake)
         }
+        printed(pin);
       }
       const what = await Promise.race([signal, sleep(CHECK_MS).then(() => 'check')]);
       if (what === 'closed') return null;
@@ -985,6 +1148,11 @@ async function sleepOnSocket(pin, input, still, mine) {
         pause = now;
         look = true;
       }
+      if (again && Date.now() >= again) {
+        again = null; // this once: the look it makes sets no other
+        look = true;
+      }
+      await bindAgain(input);
     }
   } finally {
     clearInterval(pinger);
@@ -1013,6 +1181,12 @@ async function wait(input) {
   for (let tries = 0; tries < 3; tries++) {
     if (!still() || process.ppid === 1) return 0;
     if (!allowed(input.cwd) || !kept()?.token) return 0;
+    // Unhooked: nothing is asked, no socket opened, until it's hooked up again here or the runner hears it was.
+    if (unhookedHere(input)) {
+      await sleep(WAIT * 1000);
+      tries--;
+      continue;
+    }
     const t = Date.now();
     const out = await sleepOnSocket(pin, input, still, mine);
     if (out === undefined) break;
@@ -1034,7 +1208,7 @@ async function wait(input) {
       got = await api(
         pin,
         // With its word on the pause file, as a check-in gives it: a Resume its runner can't apply waits on it.
-        `/v1/runner/hook/notes?session=${input.session_id}&wait=${WAIT}&paused=${pausedRev(input.session_id) ?? 'none'}`,
+        `/v1/runner/hook/notes?session=${input.session_id}&wait=${WAIT}&receipt=1&paused=${pausedRev(input.session_id) ?? 'none'}`,
         {},
         (WAIT + 15) * 1000,
       );
@@ -1053,17 +1227,19 @@ async function wait(input) {
       continue;
     }
     if (got.unhooked) {
-      // Nothing reaches it while it's unhooked. It keeps looking, slowly, so Hook up in Rhesa reaches it again.
+      // Marked here now (api), so the loop above asks nothing more until it's hooked up again.
       await sleep(WAIT * 4000);
       continue;
     }
-    // Rhesa handed these over once and won't again: deliver them even if a newer waiter took over meanwhile.
+    // Rhesa gives these to no other hook for two minutes: deliver them even if a newer waiter took over meanwhile.
     const words = await take(pin, got.notes ?? [], input, 'wait');
     if (words.length) {
       if (still()) rmSync(mine, { force: true });
-      process.stderr.write(`${words.join('\n\n---\n\n')}\n`);
+      await say(pin, process.stderr, words.join('\n\n---\n\n'));
       return 2; // wakes the session (asyncRewake)
     }
+    printed(pin);
+    await bindAgain(input);
     const left = WAIT * 1000 - (Date.now() - t);
     if (left > 0) await sleep(left); // never faster than one look per WAIT, whatever answers
   }
@@ -1093,15 +1269,12 @@ async function hook(what, short) {
   if (typeof session !== 'string' || !SESSION_ID.test(session)) return 1;
   // Unhooked here first, so nothing reaches it even if Rhesa doesn't answer; hooked up here only once Rhesa has.
   if (what === 'unhook') {
-    saveLocal(short, { unhooked: true });
-    // Its Agent calls held for their helpers' tasks go too, with their lock, mark and any stale lock moved aside.
-    try {
-      for (const n of readdirSync(join(HOME, 'pending')))
-        if (n.startsWith(`${short}.`)) rmSync(join(HOME, 'pending', n), { force: true });
-    } catch {}
+    // This computer's own now, whoever unhooked it first: Hook up in Rhesa doesn't undo it.
+    saveLocal(short, { unhooked: true, unhookedBy: undefined });
+    forgetPending(short);
   }
   await api(pin, `/v1/runner/hook/${what}`, { method: 'POST', body: JSON.stringify({ session }) });
-  if (what === 'hookup') saveLocal(short, { unhooked: false });
+  if (what === 'hookup') saveLocal(short, { unhooked: false, unhookedBy: undefined });
   console.log(
     what === 'unhook'
       ? `Unhooked session ${short}. Notes from Rhesa no longer reach it. To hook it up again, run /rhesa hookup here.`
@@ -2181,7 +2354,7 @@ async function taken(input) {
       continue; // another hook took it first
     }
     rmSync(aside, { force: true });
-    const pin = denied ? ready(input) : null;
+    const pin = denied && !unhookedHere(input) ? ready(input) : null;
     if (pin)
       await api(
         pin,
@@ -2320,7 +2493,8 @@ async function permission(input) {
       return false;
     }
   };
-  const there = (body) =>
+  const there = async (body) =>
+    unhookedHere(input) ||
     api(pin, `/v1/runner/hook/prompt/${encodeURIComponent(id)}/gone`, { method: 'POST', body }, 2_000).catch(
       () => {},
     );
@@ -2403,6 +2577,7 @@ async function permission(input) {
     // Nobody answered here in time, or an answer that isn't for this call: the machine asks, and the card says so.
     // The marker stays, `done`, for this call's own after-tool hook, should the person allow it there later.
     if (watching) markAs({ done: true });
+    if (unhookedHere(input)) return 0; // unhooked in Rhesa meanwhile: its card went with the press
     await api(pin, `/v1/runner/hook/prompt/${encodeURIComponent(id)}/gone`, {
       method: 'POST',
       body: '{"asked":true}',
@@ -2459,10 +2634,12 @@ async function main([cmd, arg]) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url))
   main(process.argv.slice(2))
     .then(async (code) => {
-      // Refusals get two seconds at most: Claude Code keeps a hook's output only if it ends inside its timeout, and the
-      // note already printed is marked delivered (the review team). One that doesn't make it in time stays marked
-      // delivered in Rhesa; the Mac's notes log keeps the refusal.
-      const enough = new Promise((done) => setTimeout(done, 2000).unref()); // honesty: a hook's exit wait; moves no stage
+      // Refusals and receipts get two seconds at most, and none past 14 seconds of the hook's 15 (the waiter has a day):
+      // Claude Code keeps a hook's output only if it ends inside its timeout (the review team). A receipt that doesn't
+      // make it goes with the next look. A refusal that doesn't leaves the note to be offered, and refused, again; the
+      // Mac's notes log keeps it.
+      const left = process.argv[2] === 'wait' ? 2000 : Math.max(0, 14_000 - process.uptime() * 1000);
+      const enough = new Promise((done) => setTimeout(done, Math.min(2000, left)).unref()); // honesty: a hook's exit wait; moves no stage
       await Promise.race([Promise.all(afterOutput), enough]);
       return code;
     })

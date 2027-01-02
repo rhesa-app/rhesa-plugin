@@ -105,16 +105,8 @@ export const TOOLS = [
 export const AGENT_TYPES = ['general-purpose', 'Explore', 'Plan', 'statusline-setup', 'claude-code-guide'];
 /** The other closed words a fact may carry: the runner and Rhesa check against the same (tests hold them equal). */
 export const WORDS = {
-  source: ['startup', 'resume', 'clear', 'compact', 'fork'],
-  model: ['opus', 'sonnet', 'haiku', 'fable', 'other'],
   kind: ['permission', 'idle', 'input'],
-  trigger: ['auto', 'manual'],
-  reason: ['clear', 'resume', 'logout', 'prompt_input_exit', 'other'],
 };
-const familyOf = (model) =>
-  typeof model === 'string' && model
-    ? (/(opus|sonnet|haiku|fable)/i.exec(model)?.[1]?.toLowerCase() ?? 'other')
-    : null;
 /** A subagent as Rhesa may know it: an opaque id made from its own (never its own), and a fixed type. */
 export const subOf = (session, id) =>
   `sub-${createHash('sha256')
@@ -173,8 +165,6 @@ export function actsOf(command) {
   return [...acts];
 }
 
-const int = (n, max) => (Number.isSafeInteger(n) && n >= 0 && n <= max ? n : undefined);
-
 /** The most a helper's name or task is, in characters (code points, so a pair is never split). */
 export const LINE_MAX = 80;
 /**
@@ -228,19 +218,9 @@ export function factOf(input, now = Date.now(), o = { names: false, task: '' }) 
   const task = o.names && o.task ? oneLine(o.task) : '';
   switch (input.hook_event_name) {
     case 'SessionStart':
-      return {
-        ...base,
-        e: 'start',
-        ...(WORDS.source.includes(input.source) ? { source: input.source } : {}),
-        ...(familyOf(input.model) ? { model: familyOf(input.model) } : {}),
-      };
+      return { ...base, e: 'start' };
     case 'UserPromptSubmit':
-      return {
-        ...base,
-        ...agent,
-        e: 'prompt',
-        len: typeof input.prompt === 'string' ? Math.min(input.prompt.length, 1e7) : 0,
-      };
+      return { ...base, ...agent, e: 'prompt' };
     case 'PostToolUse':
     case 'PostToolUseFailure': {
       const ok = input.hook_event_name === 'PostToolUse';
@@ -265,18 +245,15 @@ export function factOf(input, now = Date.now(), o = { names: false, task: '' }) 
           /(?:^|[^&>])&(?![&>])/.test(bare) ||
           /\|\||;|\||\n/.test(bare.replace(/&&/g, '')) ||
           (!ok && bare.includes('&&')));
-      const ms = int(Math.round(Number(input.duration_ms ?? input.tool_response?.duration_ms)), 86_400_000);
       return {
         ...base,
         ...agent,
         e: 'tool',
         tool,
         ok,
-        ...(input.is_interrupt === true ? { stopped: true } : {}),
         ...(tool === 'Bash' && !bg && Number.isSafeInteger(code) && code <= 255 ? { exit: code } : {}),
         ...(acts.length ? { acts } : {}),
         ...(mixed ? { mixed: true } : {}),
-        ...(ms !== undefined ? { ms } : {}),
       };
     }
     case 'Notification': {
@@ -297,17 +274,9 @@ export function factOf(input, now = Date.now(), o = { names: false, task: '' }) 
     case 'TeammateIdle':
       return agentId ? { ...base, ...named, e: 'stop' } : null;
     case 'PreCompact':
-      return {
-        ...base,
-        e: 'compact',
-        ...(WORDS.trigger.includes(input.trigger) ? { trigger: input.trigger } : {}),
-      };
+      return { ...base, e: 'compact' };
     case 'SessionEnd':
-      return {
-        ...base,
-        e: 'end',
-        ...(WORDS.reason.includes(input.reason) ? { reason: input.reason } : {}),
-      };
+      return { ...base, e: 'end' };
     default:
       return null;
   }

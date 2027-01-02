@@ -8,7 +8,8 @@
  *
  * Runs after every tool, so it loads nothing unless the marker is there: one look at a file, then out. Only then does it
  * load the session hook and tell Rhesa, with a short timeout. After post_update it also tells Rhesa where an agent's ask
- * was made (askedHere). It prints nothing and decides nothing about any tool.
+ * was made (askedHere), and after any tool an ask it couldn't tell it of (bindAgain). It prints nothing and decides
+ * nothing about any tool.
  */
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -80,14 +81,19 @@ async function main() {
   }
   const afterTool = input.hook_event_name === 'PostToolUse' || input.hook_event_name === 'PostToolUseFailure';
   // A prompt for this very call still on Today (session-hook.mjs `ran`): the person answered it on the computer.
+  // And an ask Rhesa wasn't told of when it was made (session-hook.mjs `bindAgain`): told again now.
   let prompts = false;
+  let asks = false;
   if (afterTool)
     try {
-      prompts = readdirSync(join(HOME, 'sessions')).some((n) => n.startsWith(`${session}.prompt-`));
+      const names = readdirSync(join(HOME, 'sessions'));
+      prompts = names.some((n) => n.startsWith(`${session}.prompt-`));
+      asks = names.some((n) => n.startsWith(`${session}.ask-`));
     } catch {}
   await Promise.all([
     asked,
     marker ? import('./session-hook.mjs').then((h) => h.answered(input, !afterTool)) : null,
+    asks ? import('./session-hook.mjs').then((h) => h.bindAgain(input)) : null,
     prompts ? import('./session-hook.mjs').then((h) => h.ran(input)) : null,
   ]);
 }

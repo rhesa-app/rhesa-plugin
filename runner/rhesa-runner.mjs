@@ -222,9 +222,10 @@ const macProven = () =>
 const NC = (TESTING && process.env.RHESA_NC) || '/usr/bin/nc';
 /**
  * The look for jobs, saying what this runner checks (docs/runs.md): 9 runs Codex jobs and checks their sentence
- * (`does`); 10 also takes a restart signed by Rhesa's key where it takes a Start so (signedFor 'restart', 21 Dec 2026).
+ * (`does`); 10 also takes a restart signed by Rhesa's key where it takes a Start so (signedFor 'restart', 21 Dec 2026);
+ * 11 hears which sessions were hooked up again in Rhesa (hookedThere).
  */
-export const PROTOCOL = 10;
+export const PROTOCOL = 11;
 /**
  * What a Codex run does, as the Start card says it before the press and as the job it signs holds it word for word
  * (the lead's decision of 19 Dec 2026, step 5): a job whose sentence isn't exactly this is refused.
@@ -1339,29 +1340,30 @@ export const FACT_WORDS = {
     'other',
   ],
   agent_type: ['general-purpose', 'Explore', 'Plan', 'statusline-setup', 'claude-code-guide', 'custom'],
-  source: ['startup', 'resume', 'clear', 'compact', 'fork'],
-  model: ['opus', 'sonnet', 'haiku', 'fable', 'other'],
   kind: ['permission', 'idle', 'input'],
-  trigger: ['auto', 'manual'],
-  reason: ['clear', 'resume', 'logout', 'prompt_input_exit', 'other'],
 };
+/**
+ * What hooks wrote until 2 Jan 2027 and nobody read (session-events.ts UNREAD): taken off a line, never a reason to drop
+ * it. A session keeps the plugin it started with, so these come from an older one for as long as it runs.
+ */
+const UNREAD = ['len', 'ms', 'stopped', 'model', 'source', 'reason', 'trigger'];
 /** Which keys each kind of line may carry beside the common ones, as Rhesa's schema has them (session-events.ts). */
 const FACT_COMMON = ['v', 'id', 'client', 'session', 'at', 'e', 'agent'];
 const FACT_BY_KIND = {
-  start: ['source', 'model'],
-  prompt: ['len'],
-  tool: ['tool', 'ok', 'stopped', 'exit', 'acts', 'mixed', 'ms'],
+  start: [],
+  prompt: [],
+  tool: ['tool', 'ok', 'exit', 'acts', 'mixed'],
   wait: ['kind'],
   stop: [],
   sub_start: [],
   sub_stop: [],
-  compact: ['trigger'],
-  end: ['reason'],
+  compact: [],
+  end: [],
 };
 /** The keys each kind of line must carry, as Rhesa's schema has them. */
-const FACT_NEEDS = { prompt: ['len'], tool: ['tool', 'ok'], wait: ['kind'] };
+const FACT_NEEDS = { tool: ['tool', 'ok'], wait: ['kind'] };
 /** Each number's own range, as Rhesa's schema has it: a whole number in it, never a float that could carry bytes. */
-const FACT_RANGES = { len: [0, 1e7], exit: [0, 255], ms: [0, 86_400_000] };
+const FACT_RANGES = { exit: [0, 255] };
 /** How far back and ahead a line's time may be, as Rhesa keeps them. */
 const FACT_PAST_MS = 3 * 86_400_000;
 const FACT_AHEAD_MS = 300_000;
@@ -1386,7 +1388,7 @@ export const isFact = (v, now = Date.now()) => {
     if (k === 'at') return Number.isSafeInteger(x) && x > now - FACT_PAST_MS && x <= now + FACT_AHEAD_MS;
     if (k in FACT_RANGES) return Number.isSafeInteger(x) && x >= FACT_RANGES[k][0] && x <= FACT_RANGES[k][1];
     if (k === 'ok') return typeof x === 'boolean';
-    if (k === 'stopped' || k === 'mixed') return x === true;
+    if (k === 'mixed') return x === true;
     if (k === 'agent')
       return (
         !!x &&
@@ -1563,6 +1565,7 @@ export function flushEvents(now = Date.now(), force = false, clock = () => Date.
           .flatMap((l) => {
             try {
               const { here, ...v } = JSON.parse(l);
+              for (const k of UNREAD) delete v[k];
               if (!isFact(v, now) || !hookedHere(v.session, seen)) return [];
               wheres.set(v, here);
               return [v];
@@ -1629,6 +1632,7 @@ export function flushEvents(now = Date.now(), force = false, clock = () => Date.
           });
           // Too many this hour, or lines Rhesa refused: what's left of this batch goes, never sent again.
           if (!r.ok && r.status !== 400 && r.status !== 413 && r.status !== 429) return sent;
+          if (r.ok) unhookedThere((await r.json().catch(() => null))?.unhooked);
           sent += events.length;
           heard = now;
         }
@@ -1696,6 +1700,50 @@ const sessionRecord = (session) => {
     return {};
   }
 };
+/** Written whole, then put in place. Never throws: Rhesa says it again, and the stops and jobs beside it must go on. */
+const keepRecord = (rec) => {
+  const to = join(SESSIONS, `${shortOf(rec.session)}.json`);
+  const tmp = `${to}.${process.pid}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(rec), { mode: 0o600 });
+    renameSync(tmp, to);
+  } catch {}
+};
+/** The records here of the sessions Rhesa named: only ones this computer hooked up, by their full id. */
+const recordsOf = (ids) =>
+  (Array.isArray(ids) ? ids : [])
+    .filter((id) => typeof id === 'string' && SESSION_ID.test(id))
+    .map((id) => ({ id, rec: sessionRecord(id) }))
+    .filter(({ id, rec }) => rec.session === id)
+    .map(({ rec }) => rec);
+/**
+ * Unhooked in Rhesa, as its answer to a batch said (docs/sessions.md, Unhook): marked in the session's own record, which
+ * every hook and this runner check before they send, so nothing more goes. One unhooked at this computer stays its own.
+ */
+function unhookedThere(ids) {
+  for (const rec of recordsOf(ids))
+    if (rec.unhooked !== true) keepRecord({ ...rec, unhooked: true, unhookedBy: 'rhesa' });
+}
+/**
+ * Paired anew: what the old pairing was told of its sessions is over, and Rhesa gives each to this pairing only once it
+ * calls. So each calls once more; one still unhooked there is told so again, and can then be hooked up from here or there.
+ */
+function forgetUnhooks() {
+  let names = [];
+  try {
+    names = readdirSync(SESSIONS).filter((n) => /^[a-z0-9]{8}\.json$/.test(n));
+  } catch {}
+  for (const n of names)
+    try {
+      const { unhookedBy, ...rec } = JSON.parse(readFileSync(join(SESSIONS, n), 'utf8'));
+      if (unhookedBy === 'rhesa') keepRecord({ ...rec, unhooked: false });
+    } catch {}
+}
+/** Hooked up again in Rhesa: only a mark Rhesa's own unhook made goes, never one made here (/rhesa unhook). */
+function hookedThere(ids) {
+  for (const { unhookedBy, ...rec } of recordsOf(ids))
+    if (rec.unhooked === true && unhookedBy === 'rhesa') keepRecord({ ...rec, unhooked: false });
+}
 /**
  * Why this Mac won't apply a pause or resume Rhesa handed it, or null. A pause only for a session that checked in on
  * this Mac (its hooks keep its full id) and isn't unhooked here. A resume only takes away a pause Rhesa made, so it
@@ -2303,6 +2351,7 @@ async function waitPaired(start, answer, say, want, browse, loop) {
         rpId: site.hostname,
         kind: 'server',
       });
+      forgetUnhooks();
       log({ event: 'paired', runner: start.id, server: server.fingerprint });
       say(pairedNext(config().repos));
       return true;
@@ -2342,6 +2391,7 @@ async function waitPaired(start, answer, say, want, browse, loop) {
       // Paired with --expect: Face ID stays required whatever Rhesa says; only the passkey's signed off lifts it.
       ...(server ? { serverKey: server, requireFaceId: want ? true : r.requireFaceId !== false } : {}),
     });
+    forgetUnhooks();
     log({ event: 'paired', runner: start.id, fingerprint: mine, ...(want ? { expected: true } : {}) });
     say(pairedNext(config().repos));
     return true;
@@ -6148,6 +6198,7 @@ export async function once(now = Date.now(), wait = 25, stopsOnly = false) {
       signal: AbortSignal.timeout((wait + 60) * 1000),
     })
   ).json();
+  hookedThere(got?.hooked);
   // Stopped here and Rhesa not told yet (it was down at the time): told with each look until it hears.
   await tellOff().catch(() => false);
   // Face ID for this computer's work, as Rhesa hands it out (Face ID optional): on at once, off only signed.
